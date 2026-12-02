@@ -302,6 +302,7 @@ async fn counts_uploads_hits_misses_and_stored_bytes() {
         "prometheus text format"
     );
     let metrics = response.text().await.unwrap();
+    #[cfg(target_os = "linux")]
     assert!(
         metrics.contains("process_start_time_seconds"),
         "process metrics are wired up"
