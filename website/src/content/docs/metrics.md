@@ -24,12 +24,12 @@ scrape_configs:
 
 ## Exposed metrics
 
-| Metric                                       | Type    | Description                                                                                                                           |
-| -------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `cache_requests_total{result="hit"\|"miss"}` | counter | Cache download-URL lookups by result. A restore-key prefix match counts as a `hit`.                                                   |
-| `cache_uploads_total`                        | counter | Cache uploads finalized into cache entries.                                                                                           |
-| `cache_storage_bytes`                        | gauge   | Total size of finalized cache payloads currently in storage.                                                                          |
-| `process_*`                                  | gauge   | Default process metrics: CPU, resident and virtual memory, open file descriptors, threads, and `process_start_time_seconds` (uptime). |
+| Metric                                       | Type    | Description                                                                                                                                       |
+| -------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cache_requests_total{result="hit"\|"miss"}` | counter | Cache download-URL lookups by result. A restore-key prefix match counts as a `hit`.                                                               |
+| `cache_uploads_total`                        | counter | Cache uploads finalized into cache entries.                                                                                                       |
+| `cache_storage_bytes`                        | gauge   | Total size of finalized cache payloads currently in storage.                                                                                      |
+| `process_*`                                  | gauge   | Default process metrics: CPU, resident and virtual memory, open file descriptors, threads, and `process_start_time_seconds` (uptime). Linux only. |
 
 Rates are derived in [PromQL](https://prometheus.io/docs/prometheus/latest/querying/basics/), e.g. requests per minute and hit ratio:
 

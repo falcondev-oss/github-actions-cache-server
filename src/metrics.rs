@@ -24,6 +24,8 @@ pub(crate) enum LookupResult {
 impl Metrics {
     pub(crate) fn new() -> Result<Self, prometheus::Error> {
         let registry = Registry::new();
+        // prometheus only ships the process collector on Linux.
+        #[cfg(target_os = "linux")]
         registry.register(Box::new(
             prometheus::process_collector::ProcessCollector::for_self(),
         ))?;
