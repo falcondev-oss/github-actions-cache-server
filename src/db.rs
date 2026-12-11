@@ -295,7 +295,7 @@ impl EntryIdentity {
         let tuple = [&self.key, &self.version, &self.scope, &self.repo_id];
         // Serializing an array of strings cannot fail.
         let json = serde_json::to_vec(&tuple).unwrap_or_default();
-        format!("{:x}", Sha256::digest(json))
+        base16ct::lower::encode_string(&Sha256::digest(json))
     }
 }
 

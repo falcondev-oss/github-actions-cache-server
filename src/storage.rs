@@ -31,8 +31,7 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use utoipa::ToSchema;
 
 pub(crate) use self::adapter::{
-    Adapter, ByteStream, DownloadStream, EndPosition, Extent, RangeRequest, StartPosition,
-    UploadKind,
+    Adapter, ByteStream, DownloadStream, Extent, RangeRequest, UploadKind,
 };
 use self::adapter::{ReadError, clamp_range};
 use self::leases::{
@@ -191,10 +190,7 @@ fn stream_parts(
         .then(move |index| {
             let adapter = Arc::clone(&adapter);
             let name = part_object(&folder, index);
-            let range = (index == first && skip > 0).then_some(RangeRequest {
-                start: StartPosition::Index(skip),
-                end: EndPosition::LastByte,
-            });
+            let range = (index == first && skip > 0).then_some(RangeRequest::FromStart(skip));
             async move {
                 adapter
                     .download_stream(&name, range)
@@ -1178,7 +1174,7 @@ fn random_capability() -> Result<String> {
 }
 
 fn capability_hash(capability: &str) -> String {
-    format!("{:x}", Sha256::digest(capability))
+    base16ct::lower::encode_string(&Sha256::digest(capability))
 }
 
 /// A cache entry with the position of the first match candidate it satisfies.

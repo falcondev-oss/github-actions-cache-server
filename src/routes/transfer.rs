@@ -17,9 +17,7 @@ use serde::Deserialize;
 
 use super::AppState;
 use crate::http::HttpError;
-use crate::storage::{
-    DownloadError, EndPosition, Extent, RangeRequest, StartPosition, UploadAccess,
-};
+use crate::storage::{DownloadError, Extent, RangeRequest, UploadAccess};
 
 /// Clients without a request id intermittently fail with EOF (tonistiigi/go-actions-cache).
 const REQUEST_ID: HeaderName = HeaderName::from_static("x-ms-request-id");
@@ -137,22 +135,11 @@ fn parse_range(headers: &HeaderMap) -> Option<RangeRequest> {
         .get(X_MS_RANGE)
         .or_else(|| headers.get(RANGE))?
         .to_str()
-        .ok()?
-        .trim();
-    // The unit is case-insensitive (RFC 9110 §14.1); the parser only knows `bytes=`.
-    let ranges = value
-        .get(..6)?
-        .eq_ignore_ascii_case("bytes=")
-        .then(|| value.get(6..))??;
-    let parsed = parse_range_header(&format!("bytes={ranges}")).ok()?;
-    let &[range] = parsed.ranges.as_slice() else {
+        .ok()?;
+    let [range] = parse_range_header(value.trim()).ok()?.into_ranges()[..] else {
         return None;
     };
-    let inverted = matches!(
-        (range.start, range.end),
-        (StartPosition::Index(start), EndPosition::Index(end)) if end < start
-    );
-    (!inverted).then_some(range)
+    Some(range)
 }
 
 pub(super) async fn download(
