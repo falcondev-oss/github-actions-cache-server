@@ -264,7 +264,7 @@ fn token() -> Result<String> {
     Ok(jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &claims,
-        &jsonwebtoken::EncodingKey::from_secret(b"benchmark"),
+        &jsonwebtoken::EncodingKey::from_secret(b"benchmark")?,
     )?)
 }
 

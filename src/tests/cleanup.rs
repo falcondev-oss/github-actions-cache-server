@@ -11,7 +11,7 @@ use super::harness::{
 use crate::cleanup::{CleanupSummary, Task, reconcile_orphaned_storage};
 use crate::db::{StorageLocation, now_ms, uploads};
 use crate::error::{Failure, Result};
-use crate::storage::{AuthorizedUpload, CreatedUpload, EndPosition, RangeRequest, StartPosition};
+use crate::storage::{AuthorizedUpload, CreatedUpload, RangeRequest};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -218,13 +218,7 @@ async fn part_cleanup_waits_for_an_active_parts_download() {
     let storage = server.storage();
     // Ranged, and opened before the Merge can finish, so it reads the Parts on every backend.
     let reading_parts = storage
-        .download(
-            &location.id,
-            Some(RangeRequest {
-                start: StartPosition::Index(0),
-                end: EndPosition::LastByte,
-            }),
-        )
+        .download(&location.id, Some(RangeRequest::FromStart(0)))
         .await
         .unwrap()
         .unwrap();

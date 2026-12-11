@@ -33,10 +33,8 @@ impl UploadKind {
     }
 }
 
-pub(crate) use http_range_header::{EndPosition, StartPosition};
-
 /// A requested byte range, resolved against the object length when it is read.
-pub(crate) type RangeRequest = http_range_header::SyntacticallyCorrectRange;
+pub(crate) use http_range_header::SyntacticallyCorrectRange as RangeRequest;
 
 /// An inclusive byte range that was actually served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,13 +53,10 @@ impl ByteRange {
 /// than the object covers all of it (RFC 9110 §14.1.2).
 pub(crate) fn clamp_range(range: RangeRequest, size: u64) -> Option<ByteRange> {
     let last = size.checked_sub(1)?;
-    let start = match range.start {
-        StartPosition::Index(start) => start,
-        StartPosition::FromLast(suffix) => size.saturating_sub(suffix),
-    };
-    let end = match range.end {
-        EndPosition::Index(end) => end.min(last),
-        EndPosition::LastByte => last,
+    let (start, end) = match range {
+        RangeRequest::FromStart(start) => (start, last),
+        RangeRequest::FromLast(suffix) => (size.saturating_sub(suffix), last),
+        RangeRequest::Indexed(start, end) => (start, end.min(last)),
     };
     (start <= end).then_some(ByteRange { start, end })
 }
