@@ -50,7 +50,7 @@ For runners managed by Actions Runner Controller, follow the [ARC guide](/guides
 
 #### Upgrades
 
-With the defaults (filesystem storage, SQLite, one replica) the pod keeps its data on a ReadWriteOnce volume, which only one node can attach. The chart then stops the old pod before it creates the new one (`maxSurge: 0`), so the volume can move to another node, and an upgrade has a short downtime. With more than one replica the chart keeps the Kubernetes default rolling update.
+With the defaults (filesystem storage, SQLite, one replica) the pod keeps its data on a ReadWriteOnce volume, which only one node can attach. The chart then stops the old pod before it creates the new one (`maxSurge: 0`), so the volume can move to another node, and an upgrade has a short downtime. Every other setup keeps the Kubernetes default rolling update.
 
 The new pod can still start while the old one finishes its [graceful shutdown](#graceful-shutdown), so for a few seconds two servers use the same SQLite file and cache directory. To rule that out, use `Recreate`, which waits for the old pod to exit:
 
@@ -59,7 +59,12 @@ strategy:
   type: Recreate
 ```
 
-A release first installed with Helm 4 can fail this upgrade with `spec.strategy.rollingUpdate: Forbidden`. Upgrade once without `strategy`, then set it.
+A release first installed with Helm 4 can fail this upgrade with `spec.strategy.rollingUpdate: Forbidden`, because server-side apply keeps the `rollingUpdate` field Kubernetes filled in. Clear it once, then upgrade again:
+
+```bash
+kubectl patch deployment cache-server-github-actions-cache-server \
+  -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+```
 
 #### Graceful shutdown
 
