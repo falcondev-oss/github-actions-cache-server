@@ -10,6 +10,10 @@ image:
   # Overrides the image tag whose default is the chart appVersion.
   tag: ''
 
+# -- Deployment update strategy (`spec.strategy`), passed through verbatim.
+# Empty: a single pod with a PVC gets maxSurge 0 / maxUnavailable 1, see "Upgrades" in the getting started docs.
+strategy: {}
+
 imagePullSecrets: []
 nameOverride: ''
 fullnameOverride: ''

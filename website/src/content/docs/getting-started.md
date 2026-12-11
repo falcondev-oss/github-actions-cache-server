@@ -48,6 +48,24 @@ helm install cache-server oci://ghcr.io/falcondev-oss/charts/github-actions-cach
 
 For runners managed by Actions Runner Controller, follow the [ARC guide](/guides/actions-runner-controller).
 
+#### Upgrades
+
+With the defaults (filesystem storage, SQLite, one replica) the pod keeps its data on a ReadWriteOnce volume, which only one node can attach. The chart then stops the old pod before it creates the new one (`maxSurge: 0`), so the volume can move to another node, and an upgrade has a short downtime. Every other setup keeps the Kubernetes default rolling update.
+
+The new pod can still start while the old one finishes its [graceful shutdown](#graceful-shutdown), so for a few seconds two servers use the same SQLite file and cache directory. To rule that out, use `Recreate`, which waits for the old pod to exit:
+
+```yaml title="values.yaml"
+strategy:
+  type: Recreate
+```
+
+A release first installed with Helm 4 can fail this upgrade with `spec.strategy.rollingUpdate: Forbidden`, because server-side apply keeps the `rollingUpdate` field Kubernetes filled in. Clear it once, then upgrade again:
+
+```bash
+kubectl patch deployment cache-server-github-actions-cache-server \
+  -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+```
+
 #### Graceful shutdown
 
 On `SIGTERM` the server stops accepting connections, finishes in-flight requests and running merges, then exits. Ingress controllers learn about a removed pod asynchronously, so add a `preStop` sleep to keep serving until they do. The image has no shell, so use the native sleep handler (Kubernetes 1.30+) and set a grace period longer than the sleep:
