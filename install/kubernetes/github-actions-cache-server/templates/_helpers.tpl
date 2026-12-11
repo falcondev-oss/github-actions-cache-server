@@ -107,6 +107,26 @@ pods attach to the same volume.
 {{- end }}
 
 {{/*
+Deployment update strategy. An explicit .Values.strategy wins. Otherwise a
+single pod with a PVC stops before its replacement is created: the default
+maxSurge would start the new pod first, and it would wait forever for a
+ReadWriteOnce volume the old pod holds on another node. This stays a
+RollingUpdate, because Kubernetes defaults rollingUpdate on existing
+Deployments and server-side apply (Helm 4) cannot remove that unowned field,
+so a switch to Recreate fails on upgrade.
+*/}}
+{{- define "github-actions-cache-server.strategy" -}}
+{{- if .Values.strategy -}}
+{{ toYaml .Values.strategy }}
+{{- else if and (eq (include "github-actions-cache-server.pvcEnabled" .) "true") (ne (include "github-actions-cache-server.multipleReplicas" .) "true") -}}
+type: RollingUpdate
+rollingUpdate:
+  maxSurge: 0
+  maxUnavailable: 1
+{{- end -}}
+{{- end }}
+
+{{/*
 Validate configuration. Fails if incompatible settings are detected.
 */}}
 {{- define "github-actions-cache-server.validate" -}}

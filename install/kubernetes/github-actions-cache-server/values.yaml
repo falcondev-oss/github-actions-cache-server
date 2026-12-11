@@ -10,6 +10,15 @@ image:
   # Overrides the image tag whose default is the chart appVersion.
   tag: ''
 
+# -- Deployment update strategy (`spec.strategy`), passed through verbatim.
+# Empty by default: a single pod with a persistent volume then uses
+# `{type: RollingUpdate, rollingUpdate: {maxSurge: 0, maxUnavailable: 1}}`, so
+# the old pod is stopped before the new one is created and a ReadWriteOnce
+# volume can move between nodes. Every other setup keeps the Kubernetes default.
+# The new pod can still start while the old one finishes its graceful shutdown;
+# set `{type: Recreate}` to rule out that overlap at the cost of a longer downtime.
+strategy: {}
+
 imagePullSecrets: []
 nameOverride: ''
 fullnameOverride: ''
