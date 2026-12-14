@@ -426,7 +426,12 @@ impl Storage {
                     extent: Extent::Whole { size },
                 }),
                 Adapter::Object(_) => Ok(DownloadStream {
-                    stream: self.merge_on_read(location, parts).await?,
+                    // An empty entry ignores the range but still skips the Merge.
+                    stream: if range.is_some() {
+                        parts
+                    } else {
+                        self.merge_on_read(location, parts).await?
+                    },
                     extent: Extent::Unsized,
                 }),
             };

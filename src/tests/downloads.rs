@@ -231,6 +231,23 @@ async fn an_empty_entry_ignores_ranges_on_every_backend() {
 }
 
 #[tokio::test]
+async fn a_range_on_an_empty_multipart_entry_does_not_start_a_merge() {
+    let server = TestServer::start().await;
+    let location = save_parts(server.storage(), "empty-parts", &[Vec::new(), Vec::new()]).await;
+    let response = get(&server, &location.id, Some("bytes=0-")).await;
+    assert_eq!(response.status(), 200);
+    assert!(response.bytes().await.unwrap().is_empty());
+    server.storage().wait_for_ongoing_merges().await;
+    assert!(
+        find_location(server.db(), &location.id)
+            .await
+            .unwrap()
+            .merged_at
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn eager_merge_only_merges_object_storage() {
     let eager = TestServer::with(&[("EAGER_MERGE", "true")]).await;
     let location = save_parts(eager.storage(), "eager", &parts()).await;
