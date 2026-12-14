@@ -9,6 +9,7 @@ use futures_util::{StreamExt as _, TryStreamExt as _};
 use tokio::fs;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio_util::io::ReaderStream;
+use tokio_util::task::TaskTracker;
 
 use super::adapter::{
     ByteStream, DownloadStream, Extent, FilesystemUsage, RangeRequest, ReadError, StorageDeletion,
@@ -19,9 +20,14 @@ use crate::error::{Failure, Result};
 /// Each read is a hop to a blocking thread; larger reads make fewer of them.
 const READ_CHUNK_BYTES: usize = 256 * 1024;
 
+/// Bound dirty data per writer. A large writeback burst can starve concurrent reads
+/// long enough to hit the Actions client's five-second socket timeout.
+const WRITEBACK_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug)]
 pub(crate) struct FilesystemAdapter {
     root: PathBuf,
+    pub(super) downloads: TaskTracker,
 }
 
 fn is_not_found(error: &io::Error) -> bool {
@@ -50,7 +56,10 @@ impl FilesystemAdapter {
     pub(crate) async fn new(root: &Path) -> Result<Self> {
         let root = std::path::absolute(root)?;
         fs::create_dir_all(&root).await?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            downloads: TaskTracker::new(),
+        })
     }
 
     /// Resolves an object name below the root, rejecting names that escape it.
@@ -148,8 +157,22 @@ impl FilesystemAdapter {
         let temp = self.safe_path(&format!("tmp-{}", uuid::Uuid::new_v4()))?;
         let written: Result<()> = async {
             let mut file = fs::File::create(&temp).await?;
+            let mut remaining = WRITEBACK_BYTES;
             while let Some(chunk) = stream.try_next().await? {
-                file.write_all(&chunk).await?;
+                let mut bytes = chunk.as_ref();
+                while !bytes.is_empty() {
+                    let (write, rest) = bytes.split_at(remaining.min(bytes.len()));
+                    file.write_all(write).await?;
+                    bytes = rest;
+                    remaining = remaining.saturating_sub(write.len());
+                    if remaining == 0 {
+                        // Let the kernel batch uploads at full speed when no reader is waiting.
+                        if !self.downloads.is_empty() {
+                            file.sync_data().await?;
+                        }
+                        remaining = WRITEBACK_BYTES;
+                    }
+                }
             }
             file.flush().await?;
             if let Some(parent) = path.parent() {
@@ -163,41 +186,6 @@ impl FilesystemAdapter {
             remove_temp(&temp).await;
         }
         written
-    }
-
-    /// Writes the concatenation of `parts` to `name`, atomically like an upload. The kernel
-    /// copies the bytes (`copy_file_range`), so they never pass through this process.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a kernel-side copy is one blocking call per part, not a stream of async reads"
-    )]
-    pub(crate) async fn concat(&self, parts: &[String], name: &str) -> Result<()> {
-        let path = self.safe_path(name)?;
-        let temp = self.safe_path(&format!("tmp-{}", uuid::Uuid::new_v4()))?;
-        let sources = parts
-            .iter()
-            .map(|part| self.safe_path(part))
-            .collect::<Result<Vec<_>>>()?;
-        let written = {
-            let temp = temp.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut merged = std::fs::File::create(&temp)?;
-                for source in sources {
-                    io::copy(&mut std::fs::File::open(source)?, &mut merged)?;
-                }
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::rename(&temp, &path)
-            })
-            .await
-            .map_err(io::Error::other)
-            .and_then(|written| written)
-        };
-        if written.is_err() {
-            remove_temp(&temp).await;
-        }
-        Ok(written?)
     }
 
     pub(crate) async fn object_exists(&self, name: &str) -> Result<bool> {

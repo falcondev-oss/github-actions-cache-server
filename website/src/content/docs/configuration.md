@@ -110,19 +110,19 @@ How long a signed direct-download URL stays valid. A shorter lifetime limits the
 
 - Default: `false`
 
-Cache data arrives in parts. By default the server merges them into one object on the first download, so with `ENABLE_DIRECT_DOWNLOADS` the first restore of every entry is still proxied through the server. With `EAGER_MERGE=true` the merge starts right after the upload completes, and the first restore can be a direct download.
+On S3, GCS and Azure Blob Storage, the server merges multipart entries on the first full download by default. With `EAGER_MERGE=true` the merge starts right after upload, so the first restore can use `ENABLE_DIRECT_DOWNLOADS` if the merge has finished.
 
-On S3, GCS and Azure Blob Storage the server streams the parts through itself into the merged object, so every upload is read back once. On the filesystem driver the merge is a kernel copy (`copy_file_range`). Eager and lazy merges share the [`MAX_CONCURRENT_MERGES`](#max_concurrent_merges) limit.
+The filesystem driver always streams the original parts for new entries and ignores both merge settings.
 
 :::caution
-Every entry occupies twice its size until the parts cleanup job removes the parts, including entries that are never restored.
+Eager merging reads every multipart upload back once and doubles its storage until the parts cleanup job runs, even if the entry is never restored.
 :::
 
 ### `MAX_CONCURRENT_MERGES`
 
 - Default: `16`
 
-How many merges one process runs at once, eager or lazy. Past that limit, restores stream the parts and a later download does the merge.
+How many object storage merges one process runs at once, eager or lazy. Past that limit, restores stream the parts and a later download does the merge.
 
 ### `DOWNLOAD_IDLE_TIMEOUT_MS`
 

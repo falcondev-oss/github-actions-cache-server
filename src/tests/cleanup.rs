@@ -207,7 +207,7 @@ async fn retention_drains_more_than_one_page() {
 }
 
 #[tokio::test]
-async fn part_cleanup_waits_for_an_active_parts_download() {
+async fn part_cleanup_requires_a_merge_and_no_active_readers() {
     let server = TestServer::start().await;
     let location = save_parts(
         server.storage(),
@@ -222,8 +222,8 @@ async fn part_cleanup_waits_for_an_active_parts_download() {
         .await
         .unwrap()
         .unwrap();
-    let merging = storage.download(&location.id, None).await.unwrap().unwrap();
-    read_all(merging.stream).await.unwrap();
+    let full = storage.download(&location.id, None).await.unwrap().unwrap();
+    read_all(full.stream).await.unwrap();
     storage.wait_for_ongoing_merges().await;
 
     server
@@ -240,6 +240,26 @@ async fn part_cleanup_waits_for_an_active_parts_download() {
     );
 
     read_all(reading_parts.stream).await.unwrap();
+    if storage_driver() == "filesystem" {
+        server
+            .state
+            .cleanup
+            .run(Task::Parts)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(part_count(&server, &location.folder_name).await, 2);
+        assert!(
+            find_location(server.db(), &location.id)
+                .await
+                .unwrap()
+                .merged_at
+                .is_none()
+        );
+        let restored = storage.download(&location.id, None).await.unwrap().unwrap();
+        assert_eq!(read_all(restored.stream).await.unwrap(), b"cache-data");
+        return;
+    }
     eventually(|| async {
         server
             .state

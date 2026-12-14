@@ -17,6 +17,10 @@ The path to the filesystem storage location. The folder will be created if it do
 
 The cache server process needs read and write access to this path (and permission to create it). No other permissions are required for this driver.
 
-## Eager merge
+## Uploads and downloads
 
-The filesystem driver has no direct downloads, so [`EAGER_MERGE`](/configuration#eager_merge) gains little here. It copies the parts into the merged file at upload time and doubles disk use per entry until the parts cleanup job runs. Leave it off unless you want the first restore to read a single file.
+The server streams each entry from its original parts, including on repeat downloads. It also reads merged files created by older versions. No migration is needed.
+
+While this server is serving downloads, it syncs uploads to disk every 8 MiB to limit writeback bursts that can stall reads on slow volumes.
+
+The filesystem driver does not support direct downloads. `EAGER_MERGE` and `MAX_CONCURRENT_MERGES` have no effect.
