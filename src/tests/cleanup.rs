@@ -226,21 +226,7 @@ async fn part_cleanup_requires_a_merge_and_no_active_readers() {
     read_all(full.stream).await.unwrap();
     storage.wait_for_ongoing_merges().await;
 
-    server
-        .state
-        .cleanup
-        .run(Task::Parts)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        part_count(&server, &location.folder_name).await,
-        2,
-        "parts are still being read"
-    );
-
-    read_all(reading_parts.stream).await.unwrap();
-    if storage_driver() == "filesystem" {
+    let cleanup_and_count = || async {
         server
             .state
             .cleanup
@@ -248,7 +234,13 @@ async fn part_cleanup_requires_a_merge_and_no_active_readers() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(part_count(&server, &location.folder_name).await, 2);
+        part_count(&server, &location.folder_name).await
+    };
+    assert_eq!(cleanup_and_count().await, 2, "parts are still being read");
+
+    read_all(reading_parts.stream).await.unwrap();
+    if storage_driver() == "filesystem" {
+        assert_eq!(cleanup_and_count().await, 2);
         assert!(
             find_location(server.db(), &location.id)
                 .await
@@ -256,27 +248,11 @@ async fn part_cleanup_requires_a_merge_and_no_active_readers() {
                 .merged_at
                 .is_none()
         );
-        let restored = storage.download(&location.id, None).await.unwrap().unwrap();
-        assert_eq!(read_all(restored.stream).await.unwrap(), b"cache-data");
-        return;
+    } else {
+        eventually(|| async { cleanup_and_count().await == 0 }).await;
     }
-    eventually(|| async {
-        server
-            .state
-            .cleanup
-            .run(Task::Parts)
-            .await
-            .unwrap()
-            .unwrap();
-        part_count(&server, &location.folder_name).await == 0
-    })
-    .await;
-    let merged = storage.download(&location.id, None).await.unwrap().unwrap();
-    assert_eq!(
-        read_all(merged.stream).await.unwrap(),
-        b"cache-data",
-        "served from the merge"
-    );
+    let restored = storage.download(&location.id, None).await.unwrap().unwrap();
+    assert_eq!(read_all(restored.stream).await.unwrap(), b"cache-data");
 }
 
 #[tokio::test]
