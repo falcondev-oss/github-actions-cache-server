@@ -1,7 +1,7 @@
 //! Authorization from the GitHub Actions runtime token.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
@@ -11,10 +11,11 @@ use jsonwebtoken::jwk::{
 };
 use jsonwebtoken::{Algorithm, AlgorithmFamily, DecodingKey, Header, Validation};
 use serde::Deserialize;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{OnceCell, RwLock};
 
 use crate::config::Config;
 use crate::error::{Failure, Result};
+use crate::sharded::Sharded;
 
 /// Permission bit that allows restoring from a scope.
 const READ_PERMISSION: u32 = 1;
@@ -33,28 +34,40 @@ pub(crate) struct ScopeGrant {
 /// Scopes and repository a request may access.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CacheScope {
-    /// Never empty.
-    pub(crate) scopes: Vec<ScopeGrant>,
+    /// Readable scope names by descending permission, the order restores search them in.
+    read_scopes: Vec<String>,
+    write_scope: Option<String>,
     pub(crate) repo_id: String,
 }
 
 impl CacheScope {
-    pub(crate) fn write_scope(&self) -> Option<&ScopeGrant> {
-        self.scopes
+    pub(crate) fn new(grants: &[ScopeGrant], repo_id: String) -> Self {
+        let mut readable: Vec<&ScopeGrant> = grants
             .iter()
-            .find(|grant| grant.permission & WRITE_PERMISSION != 0)
+            .filter(|grant| grant.permission & READ_PERMISSION != 0)
+            .collect();
+        readable.sort_by_key(|grant| std::cmp::Reverse(grant.permission));
+        Self {
+            read_scopes: readable
+                .into_iter()
+                .map(|grant| grant.scope.clone())
+                .collect(),
+            write_scope: grants
+                .iter()
+                .find(|grant| grant.permission & WRITE_PERMISSION != 0)
+                .map(|grant| grant.scope.clone()),
+            repo_id,
+        }
+    }
+
+    /// The first writable scope, which saves go to.
+    pub(crate) fn write_scope(&self) -> Option<&str> {
+        self.write_scope.as_deref()
     }
 
     /// Readable scope names by descending permission, the order restores search them in.
-    pub(crate) fn read_scopes(&self) -> Vec<String> {
-        let mut grants: Vec<ScopeGrant> = self
-            .scopes
-            .iter()
-            .filter(|grant| grant.permission & READ_PERMISSION != 0)
-            .cloned()
-            .collect();
-        grants.sort_by_key(|grant| std::cmp::Reverse(grant.permission));
-        grants.into_iter().map(|grant| grant.scope).collect()
+    pub(crate) fn read_scopes(&self) -> &[String] {
+        &self.read_scopes
     }
 }
 
@@ -67,6 +80,8 @@ pub(crate) struct Unauthorized(pub(crate) &'static str);
 struct Claims {
     ac: Option<String>,
     repository_id: Option<String>,
+    /// Only read once validation checked it is a timestamp.
+    exp: Option<serde_json::Value>,
 }
 
 /// Matches the original server's OIDC and JWKS fetch timeout.
@@ -74,38 +89,82 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 const JWKS_MAX_AGE: Duration = Duration::from_mins(10);
 const JWKS_COOLDOWN: Duration = Duration::from_secs(30);
+/// How long an authorized token is trusted without verifying it again; never past its `exp`.
+const TOKEN_CACHE_LIFETIME: Duration = Duration::from_mins(1);
+/// Bounds the memory of remembered tokens.
+const MAX_CACHED_TOKENS: usize = 4096;
+
+/// A fetched JWK set with its keys parsed once.
+#[derive(Debug)]
+struct KeySet {
+    /// `None` for a key that can't be used.
+    keys: Vec<(Jwk, Option<DecodingKey>)>,
+    fetched_at: Instant,
+}
+
+impl KeySet {
+    fn new(set: JwkSet) -> Self {
+        Self {
+            keys: set
+                .keys
+                .into_iter()
+                .map(|jwk| {
+                    let key = DecodingKey::from_jwk(&jwk).ok();
+                    (jwk, key)
+                })
+                .collect(),
+            fetched_at: Instant::now(),
+        }
+    }
+
+    fn knows(&self, header: &Header) -> bool {
+        self.keys.iter().any(|(jwk, _)| selects(jwk, header))
+    }
+
+    /// Without a `kid`, several keys can match; like `jose`, the first that verifies wins.
+    fn verify(&self, header: &Header, token: &str, validation: &Validation) -> Result<Claims> {
+        let mut verified = Err(Failure::msg("no matching key in JWKS"));
+        for (_, key) in self.keys.iter().filter(|(jwk, _)| selects(jwk, header)) {
+            verified = key
+                .as_ref()
+                .ok_or_else(|| Failure::msg("unusable key in JWKS"))
+                .and_then(|key| Ok(jsonwebtoken::decode::<Claims>(token, key, validation)?.claims));
+            if verified.is_ok() {
+                break;
+            }
+        }
+        verified
+    }
+}
 
 /// A remote JWK set, cached and refetched when a token names an unknown key.
 #[derive(Debug)]
 struct RemoteJwks {
     url: String,
-    cached: Mutex<Option<(JwkSet, Instant)>>,
+    cached: RwLock<Option<KeySet>>,
 }
 
 impl RemoteJwks {
     fn new(url: String) -> Arc<Self> {
         Arc::new(Self {
             url,
-            cached: Mutex::new(None),
+            cached: RwLock::new(None),
         })
     }
 
-    /// The keys that may have signed a token with `header`.
-    async fn keys(&self, http: &reqwest::Client, header: &Header) -> Result<Vec<Jwk>> {
-        let select = |set: &JwkSet| {
-            set.keys
-                .iter()
-                .filter(|jwk| selects(jwk, header))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        if let Some((set, fetched_at)) = self.cached.lock().await.as_ref() {
-            let keys = select(set);
+    /// Verifies `token` against the keys that may have signed a token with `header`.
+    async fn verify(
+        &self,
+        http: &reqwest::Client,
+        header: &Header,
+        token: &str,
+        validation: &Validation,
+    ) -> Result<Claims> {
+        if let Some(set) = self.cached.read().await.as_ref() {
+            let age = set.fetched_at.elapsed();
             // An unknown key refetches the set, but at most once per cooldown.
-            if (!keys.is_empty() && fetched_at.elapsed() < JWKS_MAX_AGE)
-                || fetched_at.elapsed() < JWKS_COOLDOWN
-            {
-                return Ok(keys);
+            if (age < JWKS_MAX_AGE && set.knows(header)) || age < JWKS_COOLDOWN {
+                return set.verify(header, token, validation);
             }
         }
         let set: JwkSet = http
@@ -115,9 +174,10 @@ impl RemoteJwks {
             .error_for_status()?
             .json()
             .await?;
-        let keys = select(&set);
-        *self.cached.lock().await = Some((set, Instant::now()));
-        Ok(keys)
+        let set = KeySet::new(set);
+        let verified = set.verify(header, token, validation);
+        *self.cached.write().await = Some(set);
+        verified
     }
 }
 
@@ -156,6 +216,9 @@ fn selects(jwk: &Jwk, header: &Header) -> bool {
         })
 }
 
+/// A token's scope and when it stops being trusted without verifying it again.
+type Authorized = (Arc<CacheScope>, Instant);
+
 /// Verifies runtime tokens against the configured issuer.
 #[derive(Debug)]
 pub(crate) struct TokenVerifier {
@@ -166,6 +229,9 @@ pub(crate) struct TokenVerifier {
     override_jwks: Option<Arc<RemoteJwks>>,
     discovered_jwks: OnceCell<Arc<RemoteJwks>>,
     fallback_jwks: Arc<RemoteJwks>,
+    /// Authorized tokens, so a job's repeated requests skip verification. Looked up by the token
+    /// itself: hashing it on every request costs more than the bytes it saves.
+    authorized: Sharded<Authorized>,
 }
 
 impl TokenVerifier {
@@ -181,6 +247,7 @@ impl TokenVerifier {
                 .as_ref()
                 .map(|url| RemoteJwks::new(url.to_string())),
             discovered_jwks: OnceCell::new(),
+            authorized: Sharded::default(),
             skip_validation: config.skip_token_validation,
             audience: config.actions_token_audience.clone(),
             issuer,
@@ -239,7 +306,6 @@ impl TokenVerifier {
             return Ok(jsonwebtoken::dangerous::insecure_decode::<Claims>(token)?.claims);
         }
         let header = jsonwebtoken::decode_header(token)?;
-        let keys = self.jwks().await.keys(&self.http, &header).await?;
         // The issuer and `exp` are required, `nbf` is checked when present, all without leeway.
         // The audience is checked only when configured, and then required.
         let mut validation = Validation::new(header.alg);
@@ -253,30 +319,27 @@ impl TokenVerifier {
             validation.validate_aud = false;
             validation.set_required_spec_claims(&["iss", "exp"]);
         }
-        // Without a `kid`, several keys can match; like `jose`, the first that verifies wins.
-        let mut verified = Err(Failure::msg("no matching key in JWKS"));
-        for jwk in &keys {
-            verified = DecodingKey::from_jwk(jwk)
-                .and_then(|key| jsonwebtoken::decode::<Claims>(token, &key, &validation))
-                .map(|data| data.claims)
-                .map_err(Failure::from);
-            if verified.is_ok() {
-                break;
-            }
-        }
-        verified
+        self.jwks()
+            .await
+            .verify(&self.http, &header, token, &validation)
+            .await
     }
 
     /// Authorizes a request from its `Authorization: Bearer` runtime token.
     pub(crate) async fn cache_scope(
         &self,
         headers: &HeaderMap,
-    ) -> Result<CacheScope, Unauthorized> {
+    ) -> Result<Arc<CacheScope>, Unauthorized> {
         let token = headers
             .get(AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or(Unauthorized("Authorization header missing or malformed"))?;
+        if let Some((scope, expires_at)) = self.authorized.read(token).get(token)
+            && Instant::now() < *expires_at
+        {
+            return Ok(Arc::clone(scope));
+        }
         let claims = self.claims(token).await.map_err(|error| {
             tracing::debug!(reason = rejection_reason(&error), "invalid token");
             Unauthorized("Invalid token")
@@ -295,7 +358,38 @@ impl TokenVerifier {
         let Some(repo_id) = claims.repository_id.filter(|id| !id.is_empty()) else {
             return Err(Unauthorized("Token does not contain repository id"));
         };
-        Ok(CacheScope { scopes, repo_id })
+        let scope = Arc::new(CacheScope::new(&scopes, repo_id));
+        if let Some(lifetime) = self.trusted_for(claims.exp.as_ref()) {
+            self.remember(token, Arc::clone(&scope), lifetime);
+        }
+        Ok(scope)
+    }
+
+    /// How long an authorized token may be trusted without verifying it again: until its `exp`
+    /// at most, which an unvalidated token is not held to.
+    fn trusted_for(&self, exp: Option<&serde_json::Value>) -> Option<Duration> {
+        if self.skip_validation {
+            return Some(TOKEN_CACHE_LIFETIME);
+        }
+        let exp = Duration::from_secs(exp?.as_u64()?);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        Some(exp.checked_sub(now)?.min(TOKEN_CACHE_LIFETIME))
+    }
+
+    fn remember(&self, token: &str, scope: Arc<CacheScope>, lifetime: Duration) {
+        let Some(expires_at) = Instant::now().checked_add(lifetime) else {
+            return;
+        };
+        let max = Sharded::<Authorized>::capacity_per_shard(MAX_CACHED_TOKENS);
+        let mut authorized = self.authorized.write(token);
+        if authorized.len() >= max {
+            let now = Instant::now();
+            authorized.retain(|_, (_, until)| now < *until);
+            if authorized.len() >= max {
+                authorized.clear();
+            }
+        }
+        authorized.insert(token.to_owned(), (scope, expires_at));
     }
 }
 

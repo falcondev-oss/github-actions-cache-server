@@ -8,6 +8,7 @@ mod http;
 mod metrics;
 mod routes;
 mod scope;
+mod sharded;
 mod storage;
 #[cfg(test)]
 mod tests;

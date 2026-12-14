@@ -31,7 +31,14 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
 );
 
 fn created() -> Response {
-    let request_id = HeaderValue::from_str(&uuid::Uuid::new_v4().to_string());
+    // Formatted on the stack: every uploaded block answers with one.
+    let mut buffer = [0_u8; uuid::fmt::Hyphenated::LENGTH];
+    let request_id = HeaderValue::from_bytes(
+        uuid::Uuid::new_v4()
+            .hyphenated()
+            .encode_lower(&mut buffer)
+            .as_bytes(),
+    );
     match request_id {
         Ok(request_id) => (StatusCode::CREATED, [(REQUEST_ID, request_id)]).into_response(),
         Err(_invalid) => StatusCode::CREATED.into_response(),

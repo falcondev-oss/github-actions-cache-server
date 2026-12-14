@@ -24,6 +24,7 @@ prometheus = { version = "0.14", default-features = false, features = ["process"
 pbjson = "0.9"
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "http2"] }
+rusqlite = { version = "0.43", default-features = false, features = ["cache"] }
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio", "sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"] }
 sea-orm-migration = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"] }
@@ -36,7 +37,6 @@ sqlx = { version = "0.9", default-features = false, features = ["mysql", "mysql-
 thiserror = "2"
 twirp = "0.12"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-io-timeout = "1"
 tokio-stream = { version = "0.1", default-features = false }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tower-http = { version = "0.7", features = ["cors", "limit"] }

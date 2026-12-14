@@ -38,7 +38,7 @@ fn save_identity(scope: &CacheScope, key: String, version: String) -> twirp::Res
     Ok(EntryIdentity {
         key: non_empty(key)?,
         version: non_empty(version)?,
-        scope: write_scope.scope.clone(),
+        scope: write_scope.to_owned(),
         repo_id: scope.repo_id.clone(),
     })
 }
@@ -116,7 +116,7 @@ impl crate::twirp::CacheService for AppState {
             restore_keys,
             version: non_empty(version)?,
             scopes: scope.read_scopes(),
-            repo_id: scope.repo_id.clone(),
+            repo_id: &scope.repo_id,
         };
         let matched = self.storage.cache_entry_with_download_url(&query).await?;
         self.metrics.record_lookup(if matched.is_some() {
@@ -129,7 +129,7 @@ impl crate::twirp::CacheService for AppState {
             |matched| GetCacheEntryDownloadUrlResponse {
                 ok: true,
                 signed_download_url: matched.download_url,
-                matched_key: matched.entry.key,
+                matched_key: matched.entry.key.clone(),
             },
         )))
     }

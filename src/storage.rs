@@ -9,18 +9,20 @@ mod object;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::io;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, ready};
 
 use axum::body::Bytes;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::BoxFuture;
-use futures_util::{FutureExt as _, StreamExt as _, TryStreamExt as _, future, stream};
+use futures_util::{FutureExt as _, Stream, StreamExt as _, TryStreamExt as _, future, stream};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{CaseStatement, Expr, ExprTrait as _, Func};
 use sea_orm::{
     ColumnTrait as _, Condition, ConnectionTrait, EntityTrait as _, IntoActiveModel as _,
-    QueryFilter as _, QueryOrder as _, QuerySelect as _, QueryTrait as _, TransactionTrait as _,
+    QueryFilter as _, QueryOrder as _, QuerySelect as _, QueryTrait as _,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -46,8 +48,9 @@ pub(crate) use self::lifecycle::{
 use crate::config::Config;
 pub(crate) use crate::db::EntryIdentity;
 use crate::db::{
-    CacheEntry, Db, ReaderLeaseScope, StorageLocation, Upload, cache_entries, is_unique_violation,
-    merge_leases, now_ms, retry_on_lock_conflict, storage_locations, uploads,
+    CacheEntry, Db, Promotion, ReaderLeaseScope, Sqlite, StartDownload, StorageLocation, Upload,
+    cache_entries, is_unique_violation, merge_leases, now_ms, retry_on_lock_conflict,
+    storage_locations, uploads,
 };
 use crate::error::{Failure, Result};
 
@@ -55,14 +58,15 @@ use crate::error::{Failure, Result};
 /// prefix; caps a pathological scan.
 const MAX_DANGLING_PURGE_ATTEMPTS: u32 = 10;
 
-/// What a restore asks for: a primary key plus fallbacks, tried across scopes in order.
+/// What a restore asks for: a primary key plus fallbacks, tried across scopes in order. The
+/// scopes and repository are borrowed from the caller's token, so a lookup copies neither.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CacheQuery {
+pub(crate) struct CacheQuery<'a> {
     pub(crate) primary_key: String,
     pub(crate) restore_keys: Vec<String>,
     pub(crate) version: String,
-    pub(crate) scopes: Vec<String>,
-    pub(crate) repo_id: String,
+    pub(crate) scopes: &'a [String],
+    pub(crate) repo_id: &'a str,
 }
 
 /// How a cache entry matched a [`CacheQuery`].
@@ -73,6 +77,54 @@ pub(crate) enum MatchType {
     PrefixedPrimary,
     ExactRestore,
     PrefixedRestore,
+}
+
+/// A storage location with the object whose existence shows its data is still there.
+#[derive(Debug)]
+pub(crate) struct Located {
+    location: StorageLocation,
+    /// The merged object, or Part 0 of an unmerged location; `None` once the data is gone.
+    existence_object: Option<String>,
+}
+
+impl Located {
+    pub(crate) fn new(location: StorageLocation) -> Self {
+        // A single-Part HEAD, not a full LIST: external drift wipes the whole folder and the
+        // server never produces partial Part loss, so Part 0's absence is a sufficient proxy.
+        let existence_object = if location.merged_at.is_some() {
+            Some(merged_object(&location.folder_name))
+        } else if location.parts_deleted_at.is_some() || location.part_count == 0 {
+            None
+        } else {
+            Some(part_object(&location.folder_name, 0))
+        };
+        Self {
+            location,
+            existence_object,
+        }
+    }
+
+    pub(crate) const fn location(&self) -> &StorageLocation {
+        &self.location
+    }
+}
+
+/// A matched entry and the location it points at; `None` for a dangling entry.
+#[derive(Debug)]
+pub(crate) struct Found {
+    pub(crate) entry: Arc<CacheEntry>,
+    pub(crate) match_type: MatchType,
+    pub(crate) location: Option<Arc<Located>>,
+}
+
+impl Found {
+    fn new(entry: CacheEntry, match_type: MatchType, location: Option<StorageLocation>) -> Self {
+        Self {
+            entry: Arc::new(entry),
+            match_type,
+            location: location.map(|location| Arc::new(Located::new(location))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
@@ -86,7 +138,7 @@ pub(crate) struct CacheEntryMatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DownloadUrlMatch {
     pub(crate) download_url: String,
-    pub(crate) entry: CacheEntry,
+    pub(crate) entry: Arc<CacheEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +182,69 @@ pub(crate) struct Storage {
     /// One permit per Merge this process may run at once. Each Merge holds storage connections
     /// and buffers for its whole duration; unbounded, a burst of first restores exhausts them.
     merge_slots: Arc<Semaphore>,
+    /// SQLite's prepared hot paths and group-committed writes; `None` on other databases.
+    sqlite: Option<Sqlite>,
+    /// Parts being streamed or failed, per upload. On SQLite they are counted here instead of in
+    /// the database, which then takes one write per Part instead of two.
+    parts_in_flight: PartsInFlight,
+}
+
+/// Parts of each upload being streamed into storage, or that failed to be. A failed Part stays
+/// counted until its upload is completed or abandoned, so the upload cannot complete without it.
+#[derive(Debug, Default)]
+struct PartsInFlight(Mutex<HashMap<i64, u32>>);
+
+impl PartsInFlight {
+    fn counts(&self) -> MutexGuard<'_, HashMap<i64, u32>> {
+        // The counts hold no invariant a panicking holder could break.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts a Part of `upload_id` until [`PartInFlight::finish`] is called on the returned
+    /// guard; dropped unfinished, the Part stays counted.
+    fn start(&self, upload_id: i64) -> PartInFlight<'_> {
+        self.counts()
+            .entry(upload_id)
+            .and_modify(|count| *count = count.saturating_add(1))
+            .or_insert(1);
+        PartInFlight {
+            parts: self,
+            upload_id,
+        }
+    }
+
+    fn count(&self, upload_id: i64) -> u32 {
+        self.counts().get(&upload_id).copied().unwrap_or(0)
+    }
+
+    /// Forgets the Parts of an upload that was completed or abandoned.
+    fn forget(&self, upload_id: i64) {
+        self.counts().remove(&upload_id);
+    }
+}
+
+/// A Part counted in [`PartsInFlight`] until it is recorded.
+struct PartInFlight<'a> {
+    parts: &'a PartsInFlight,
+    upload_id: i64,
+}
+
+impl PartInFlight<'_> {
+    /// Uncounts the Part once it is recorded.
+    fn finish(self) {
+        let mut counts = self.parts.counts();
+        if let Some(count) = counts.get_mut(&self.upload_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.upload_id);
+            }
+        }
+    }
+}
+
+/// What a Storage Reader Lease of `location` protects.
+fn lease_scope(location: &StorageLocation) -> ReaderLeaseScope {
+    whole_object(location).map_or(ReaderLeaseScope::Parts, |(_, scope)| scope)
 }
 
 /// Where a folder keeps its Parts.
@@ -224,6 +339,7 @@ fn take_bytes(stream: ByteStream, len: u64) -> ByteStream {
 /// Releases a Storage Reader Lease and stops its renewal once the protected stream is dropped.
 struct LeaseGuard {
     db: Db,
+    sqlite: Option<Sqlite>,
     lease_id: String,
     /// Completes once the lease is lost.
     renewal: AbortOnDropHandle<()>,
@@ -231,17 +347,47 @@ struct LeaseGuard {
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
+        let lease_id = std::mem::take(&mut self.lease_id);
+        if let Some(sqlite) = &self.sqlite {
+            sqlite.release_reader_lease(lease_id);
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let db = self.db.clone();
-        let lease_id = std::mem::take(&mut self.lease_id);
         // an unreleased lease only delays cleanup until it expires
         drop(runtime.spawn(async move {
             if let Err(error) = release_reader_lease(&db, &lease_id).await {
                 tracing::warn!(%error, lease_id, "failed to release Storage Reader Lease");
             }
         }));
+    }
+}
+
+/// A download under a Storage Reader Lease, which fails once the lease is lost and releases it
+/// when it ends.
+struct Protected {
+    inner: ByteStream,
+    lease: Option<LeaseGuard>,
+}
+
+impl Stream for Protected {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Some(lease) = &mut self.lease else {
+            return Poll::Ready(None);
+        };
+        if lease.renewal.poll_unpin(cx).is_ready() {
+            self.lease = None;
+            return Poll::Ready(Some(Err(io::Error::other("Storage Reader Lease was lost"))));
+        }
+        let item = ready!(self.inner.poll_next_unpin(cx));
+        if item.is_none() {
+            self.lease = None;
+        }
+        Poll::Ready(item)
     }
 }
 
@@ -324,6 +470,8 @@ where
 impl Storage {
     pub(crate) async fn new(db: Db, adapter: Adapter, config: Arc<Config>) -> Result<Self> {
         let storage = Self {
+            sqlite: Sqlite::new(&db)?,
+            parts_in_flight: PartsInFlight::default(),
             db,
             adapter: Arc::new(adapter),
             merge_slots: Arc::new(Semaphore::new(config.max_concurrent_merges)),
@@ -342,9 +490,15 @@ impl Storage {
 
     /// Discards an upload that cannot become a cache entry; returns the failure to report.
     async fn abandon_upload(&self, upload: &Upload, reason: String) -> Failure {
-        let deleted = uploads::Entity::delete_by_id(upload.id)
-            .exec(&self.db.pool)
-            .await;
+        self.parts_in_flight.forget(upload.id);
+        let deleted = match &self.sqlite {
+            Some(sqlite) => sqlite.delete_upload(upload.id).await,
+            None => uploads::Entity::delete_by_id(upload.id)
+                .exec(&self.db.pool)
+                .await
+                .map(drop)
+                .map_err(Failure::from),
+        };
         if let Err(error) = deleted {
             return Failure::msg(format!(
                 "{reason} (and deleting the upload failed: {error})"
@@ -368,19 +522,14 @@ impl Storage {
         };
         let guard = LeaseGuard {
             db: self.db.clone(),
+            sqlite: self.sqlite.clone(),
             lease_id,
             renewal,
         };
-        stream::unfold(Some((stream, guard)), |state| async move {
-            let (mut inner, mut lease_guard) = state?;
-            tokio::select! {
-                biased;
-                _ = &mut lease_guard.renewal => {
-                    Some((Err(io::Error::other("Storage Reader Lease was lost")), None))
-                }
-                item = inner.next() => item.map(|item| (item, Some((inner, lease_guard)))),
-            }
-        })
+        Protected {
+            inner: stream,
+            lease: Some(guard),
+        }
         .boxed()
     }
 
@@ -407,6 +556,16 @@ impl Storage {
             return self.adapter.download_stream(&object, range).await;
         }
         let part_sizes = self.part_sizes(location).await?;
+        self.download_parts(location, range, &part_sizes)
+    }
+
+    /// Reads an unmerged location from its Parts, of the given sizes.
+    fn download_parts(
+        &self,
+        location: &StorageLocation,
+        range: Option<RangeRequest>,
+        part_sizes: &[u64],
+    ) -> Result<DownloadStream, ReadError> {
         let adapter = Arc::clone(&self.adapter);
         let size = part_sizes
             .iter()
@@ -425,7 +584,7 @@ impl Storage {
             .ok_or_else(|| ReadError::RangeNotSatisfiable(parts_folder(&location.folder_name)))?;
         // The Part the range starts in, and the offset into it.
         let (mut first, mut skip) = (0_i32, served.start);
-        for &part in &part_sizes {
+        for &part in part_sizes {
             if skip < part {
                 break;
             }
@@ -444,25 +603,15 @@ impl Storage {
     /// True iff the entry's storage physically exists. A merged entry is confirmed by its merged
     /// object; an unmerged entry by its first Part. Parts deleted without a completed merge means
     /// the data is gone.
-    async fn storage_has_data(&self, location: &StorageLocation) -> Result<bool> {
-        if location.merged_at.is_some() {
-            return self
-                .adapter
-                .object_exists(&merged_object(&location.folder_name))
-                .await;
+    async fn storage_has_data(&self, located: &Located) -> Result<bool> {
+        match &located.existence_object {
+            Some(object) => self.adapter.object_exists(object).await,
+            None => Ok(false),
         }
-        if location.parts_deleted_at.is_some() || location.part_count == 0 {
-            return Ok(false);
-        }
-        // A single-part HEAD, not a full LIST: external drift wipes the whole folder and the
-        // server never produces partial Part loss, so Part 0's absence is a sufficient proxy.
-        self.adapter
-            .object_exists(&part_object(&location.folder_name, 0))
-            .await
     }
 
     async fn purge_dangling_cache_entry(&self, entry_id: &str, location_id: &str) -> Result<()> {
-        let tx = self.db.pool.begin().await?;
+        let tx = self.db.begin().await?;
         cache_entries::Entity::delete_by_id(entry_id)
             .exec(&tx)
             .await?;
@@ -470,6 +619,7 @@ impl Storage {
         // storage and can never see a row whose data is already gone. Respects reader leases.
         delete_storage_location_if_unread(&tx, location_id).await?;
         tx.commit().await?;
+        self.db.invalidate_cache_index();
         Ok(())
     }
 
@@ -508,6 +658,7 @@ impl Storage {
                 .exec(&self.db.pool)
                 .await?;
         }
+        self.db.invalidate_cache_index();
         Ok(())
     }
 
@@ -587,12 +738,17 @@ impl Storage {
         upload_id: i64,
         capability: Option<&str>,
     ) -> Result<UploadAccess> {
-        let upload: Option<(String, Option<String>)> = uploads::Entity::find_by_id(upload_id)
-            .select_only()
-            .columns([uploads::Column::FolderName, uploads::Column::CapabilityHash])
-            .into_tuple()
-            .one(&self.db.reads)
-            .await?;
+        let upload: Option<(String, Option<String>)> = match &self.sqlite {
+            Some(sqlite) => sqlite.upload_capability(upload_id).await?,
+            None => {
+                uploads::Entity::find_by_id(upload_id)
+                    .select_only()
+                    .columns([uploads::Column::FolderName, uploads::Column::CapabilityHash])
+                    .into_tuple()
+                    .one(&self.db.pool)
+                    .await?
+            }
+        };
         let Some((folder_name, stored)) = upload else {
             return Ok(UploadAccess::NotFound);
         };
@@ -622,6 +778,20 @@ impl Storage {
         stream: ByteStream,
         length: Option<u64>,
     ) -> Result<bool> {
+        if let Some(sqlite) = &self.sqlite {
+            // Counted until the Part is recorded, so completing the upload meanwhile fails.
+            let streaming = self.parts_in_flight.start(upload.id);
+            self.adapter
+                .upload_stream(
+                    &part_object(&upload.folder_name, part_index),
+                    stream,
+                    UploadKind::Part { length },
+                )
+                .await?;
+            let recorded = sqlite.finish_part(upload.id, now_ms()).await?;
+            streaming.finish();
+            return Ok(recorded);
+        }
         uploads::Entity::update_many()
             .col_expr(
                 uploads::Column::StartedPartUploadCount,
@@ -659,6 +829,32 @@ impl Storage {
         // A folder of its own: the id's ten digits are too few to never repeat a live folder.
         let folder_name = uuid::Uuid::new_v4().to_string();
         let capability = random_capability()?;
+        if let Some(sqlite) = &self.sqlite {
+            let inserted = sqlite
+                .create_upload(Upload {
+                    id,
+                    key: identity.key.clone(),
+                    version: identity.version.clone(),
+                    scope: identity.scope.clone(),
+                    repo_id: identity.repo_id.clone(),
+                    created_at: now_ms(),
+                    last_part_uploaded_at: None,
+                    started_part_upload_count: 0,
+                    finished_part_upload_count: 0,
+                    folder_name: folder_name.clone(),
+                    reservation_hash: Some(identity.reservation_hash()),
+                    capability_hash: Some(capability_hash(&capability)),
+                })
+                .await?;
+            return Ok(if inserted {
+                CreatedUpload::Created {
+                    upload: AuthorizedUpload { id, folder_name },
+                    capability,
+                }
+            } else {
+                CreatedUpload::AlreadyExists
+            });
+        }
         let inserted = uploads::Entity::insert(uploads::ActiveModel {
             id: Set(id),
             folder_name: Set(folder_name.clone()),
@@ -684,14 +880,16 @@ impl Storage {
     }
 
     pub(crate) async fn complete_upload(&self, identity: &EntryIdentity) -> Result<Option<Upload>> {
-        let upload = uploads::Entity::find()
-            .filter(
-                uploads::COLUMN
-                    .reservation_hash
-                    .eq(identity.reservation_hash()),
-            )
-            .one(&self.db.reads)
-            .await?;
+        let reservation_hash = identity.reservation_hash();
+        let upload = match &self.sqlite {
+            Some(sqlite) => sqlite.reserved_upload(&reservation_hash).await?,
+            None => {
+                uploads::Entity::find()
+                    .filter(uploads::COLUMN.reservation_hash.eq(reservation_hash))
+                    .one(&self.db.pool)
+                    .await?
+            }
+        };
         let Some(upload) = upload else {
             return Ok(None);
         };
@@ -700,10 +898,13 @@ impl Storage {
                 .abandon_upload(&upload, "No parts have been uploaded".to_owned())
                 .await);
         }
-        if upload.started_part_upload_count != upload.finished_part_upload_count {
+        let streaming = self.parts_in_flight.count(upload.id);
+        if streaming > 0 || upload.started_part_upload_count != upload.finished_part_upload_count {
+            let started =
+                i64::from(upload.started_part_upload_count).saturating_add(i64::from(streaming));
             let reason = format!(
-                "Not all parts have been uploaded (only {} of {} parts uploaded)",
-                upload.finished_part_upload_count, upload.started_part_upload_count
+                "Not all parts have been uploaded (only {} of {started} parts uploaded)",
+                upload.finished_part_upload_count
             );
             return Err(self.abandon_upload(&upload, reason).await);
         }
@@ -718,6 +919,11 @@ impl Storage {
                  found {part_count})",
                 upload.finished_part_upload_count
             );
+            return Err(self.abandon_upload(&upload, reason).await);
+        }
+        if let Some(missing) = (0..part_count).find(|index| !parts.contains_key(&index.to_string()))
+        {
+            let reason = format!("Part {missing} is missing from storage");
             return Err(self.abandon_upload(&upload, reason).await);
         }
         let size_bytes = parts
@@ -735,6 +941,7 @@ impl Storage {
         };
 
         self.promote_upload(identity, &upload, &location).await?;
+        self.parts_in_flight.forget(upload.id);
 
         if let Err(error) = self.enforce_storage_budget().await {
             tracing::warn!(%error, "Capacity-based Eviction failed after upload completion");
@@ -759,7 +966,23 @@ impl Storage {
         upload: &Upload,
         location: &StorageLocation,
     ) -> Result<()> {
-        let tx = self.db.pool.begin().await?;
+        if let Some(sqlite) = &self.sqlite {
+            return sqlite
+                .promote_upload(Promotion {
+                    identity: EntryIdentity {
+                        key: upload.key.clone(),
+                        version: upload.version.clone(),
+                        scope: identity.scope.clone(),
+                        repo_id: identity.repo_id.clone(),
+                    },
+                    upload_id: upload.id,
+                    location: location.clone(),
+                    updated_at: now_ms(),
+                    entry_id: uuid::Uuid::new_v4().to_string(),
+                })
+                .await;
+        }
+        let tx = self.db.begin().await?;
         storage_locations::Entity::insert(location.clone().into_active_model())
             .exec_without_returning(&tx)
             .await?;
@@ -846,12 +1069,13 @@ impl Storage {
             if usage <= target {
                 break;
             }
-            let tx = self.db.pool.begin().await?;
+            let tx = self.db.begin().await?;
             let deletion = delete_storage_location_if_unread(&tx, &id).await?;
             tx.commit().await?;
             if deletion != LocationDeletion::Deleted {
                 continue;
             }
+            self.db.invalidate_cache_index();
             self.adapter.delete_folder(&folder_name).await?;
             usage = match filesystem_usage.and_then(|_| self.adapter.filesystem_usage()) {
                 Some(current) => current?.used_bytes,
@@ -872,27 +1096,9 @@ impl Storage {
         location_id: &str,
         range: Option<RangeRequest>,
     ) -> Result<Option<DownloadStream>, DownloadError> {
-        let tx = self.db.pool.begin().await.map_err(Failure::from)?;
-        let location = storage_locations::Entity::find_by_id(location_id)
-            .inner_join(cache_entries::Entity)
-            .lock_exclusive()
-            .one(&tx)
-            .await
-            .map_err(Failure::from)?;
-        let Some(location) = location else {
+        let Some((location, lease_id)) = self.start_download(location_id).await? else {
             return Ok(None);
         };
-        let scope = whole_object(&location).map_or(ReaderLeaseScope::Parts, |(_, scope)| scope);
-        let lease_id =
-            create_reader_lease(&tx, &location.id, scope, deadline(LEASE_DURATION)).await?;
-        tx.commit().await.map_err(Failure::from)?;
-
-        let (db, id) = (self.db.clone(), location.id.clone());
-        drop(tokio::spawn(async move {
-            if let Err(error) = record_download(&db.pool, &id).await {
-                tracing::warn!(%error, "failed to record Cache Access");
-            }
-        }));
 
         let unserved = match self.open_location(&location, range).await {
             Ok(download) => {
@@ -918,6 +1124,43 @@ impl Storage {
         unserved
     }
 
+    /// Takes a Storage Reader Lease on a location that has an entry and records Cache Access;
+    /// `None` when no entry points at the location.
+    async fn start_download(&self, location_id: &str) -> Result<Option<(StorageLocation, String)>> {
+        if let Some(sqlite) = &self.sqlite {
+            let lease_id = uuid::Uuid::new_v4().to_string();
+            let location = sqlite
+                .start_download(StartDownload {
+                    location_id: location_id.to_owned(),
+                    lease_id: lease_id.clone(),
+                    lease_expires_at: deadline(LEASE_DURATION),
+                    lease_scope,
+                    at: now_ms(),
+                })
+                .await?;
+            return Ok(location.map(|location| (location, lease_id)));
+        }
+        let tx = self.db.begin().await?;
+        let location = storage_locations::Entity::find_by_id(location_id)
+            .inner_join(cache_entries::Entity)
+            .lock_exclusive()
+            .one(&tx)
+            .await?;
+        let Some(location) = location else {
+            return Ok(None);
+        };
+        let lease_id = create_reader_lease(
+            &tx,
+            &location.id,
+            lease_scope(&location),
+            deadline(LEASE_DURATION),
+        )
+        .await?;
+        record_download(&tx, &location.id).await?;
+        tx.commit().await?;
+        Ok(Some((location, lease_id)))
+    }
+
     /// Streams a leased location, merging its Parts on the fly when no Merge has happened yet.
     async fn open_location(
         &self,
@@ -928,13 +1171,13 @@ impl Storage {
         if whole_object(location).is_some() || range.is_some() {
             return self.download_location(location, range).await;
         }
-        self.part_sizes(location).await?;
+        let part_sizes = self.part_sizes(location).await?;
 
         // Local Parts are cheap to read twice, so the client reads them at its own pace while
         // the Merge copies them in the background.
         if let Adapter::Filesystem(_) = self.adapter.as_ref() {
             self.start_merge_detached(location, self.merge_parts(location));
-            return self.download_location(location, None).await;
+            return self.download_parts(location, None, &part_sizes);
         }
         // Object storage is read once and teed into the response and the Merge.
         let (merger_sender, merger_receiver) = mpsc::channel(1);
@@ -954,7 +1197,7 @@ impl Storage {
             .boxed()
         };
         if !self.start_merge(location, write).await? {
-            return self.download_location(location, None).await;
+            return self.download_parts(location, None, &part_sizes);
         }
         let (response_sender, response_receiver) = mpsc::channel(1);
         drop(tokio::spawn(pump_parts(
@@ -972,8 +1215,40 @@ impl Storage {
     /// key; for each key an exact match before the newest entry it prefixes.
     pub(crate) async fn match_cache_entry(
         &self,
-        query: &CacheQuery,
+        query: &CacheQuery<'_>,
     ) -> Result<Option<CacheEntryMatch>> {
+        Ok(self.find_match(query).await?.map(|found| CacheEntryMatch {
+            entry: CacheEntry::clone(&found.entry),
+            match_type: found.match_type,
+        }))
+    }
+
+    /// [`Self::match_cache_entry`], with the matched entry's storage location read in the same
+    /// query; `None` when the entry is dangling.
+    async fn find_match(&self, query: &CacheQuery<'_>) -> Result<Option<Found>> {
+        if let Some(sqlite) = &self.sqlite {
+            return sqlite.find_match(query).await;
+        }
+        let of_query = || {
+            cache_entries::Entity::find()
+                .filter(cache_entries::COLUMN.version.eq(query.version.as_str()))
+                .filter(cache_entries::COLUMN.repo_id.eq(query.repo_id))
+        };
+        let Some(first_scope) = query.scopes.first() else {
+            return Ok(None);
+        };
+        // The common hit, the primary key in the first scope, straight from the key index.
+        let primary = of_query()
+            .filter(cache_entries::COLUMN.key.eq(query.primary_key.as_str()))
+            .filter(cache_entries::COLUMN.scope.eq(first_scope.as_str()))
+            .order_by_desc(cache_entries::COLUMN.updated_at)
+            .find_also_related(storage_locations::Entity)
+            .one(&self.db.pool)
+            .await?;
+        if let Some((entry, location)) = primary {
+            return Ok(Some(Found::new(entry, MatchType::ExactPrimary, location)));
+        }
+
         let keys: Vec<&str> = std::iter::once(query.primary_key.as_str())
             .chain(query.restore_keys.iter().map(String::as_str))
             .collect();
@@ -986,29 +1261,6 @@ impl Storage {
             })
         };
         let prefix = |key: &str| self.db.dialect.starts_with(cache_entries::Column::Key, key);
-        let of_query = || {
-            cache_entries::Entity::find()
-                .filter(cache_entries::COLUMN.version.eq(query.version.as_str()))
-                .filter(cache_entries::COLUMN.repo_id.eq(query.repo_id.as_str()))
-        };
-
-        let Some(first_scope) = query.scopes.first() else {
-            return Ok(None);
-        };
-        // The common hit, the primary key in the first scope, straight from the key index.
-        let primary = of_query()
-            .filter(cache_entries::COLUMN.key.eq(query.primary_key.as_str()))
-            .filter(cache_entries::COLUMN.scope.eq(first_scope.as_str()))
-            .order_by_desc(cache_entries::COLUMN.updated_at)
-            .one(&self.db.reads)
-            .await?;
-        if let Some(entry) = primary {
-            return Ok(Some(CacheEntryMatch {
-                entry,
-                match_type: MatchType::ExactPrimary,
-            }));
-        }
-
         // Everything else in one query: each row ranks by the first candidate it satisfies.
         let rank = candidates().enumerate().fold(
             CaseStatement::new(),
@@ -1033,14 +1285,15 @@ impl Storage {
                 keys.iter()
                     .fold(Condition::any(), |any, key| any.add(prefix(key))),
             )
-            .expr_as(rank.finally(i64::MAX), "matchRank")
-            .order_by_asc(Expr::col("matchRank"))
+            .find_also_related(storage_locations::Entity)
+            .expr_as(rank.finally(i64::MAX), RANK_COLUMN)
+            .order_by_asc(Expr::col(RANK_COLUMN))
             .order_by_desc(cache_entries::COLUMN.updated_at)
-            .into_model::<RankedEntry>()
-            .one(&self.db.reads)
+            .into_model::<RankedEntry, StorageLocation>()
+            .one(&self.db.pool)
             .await?;
-        let Some((best, (_, index, _, exact))) = best.and_then(|best| {
-            let candidate = usize::try_from(best.match_rank)
+        let Some(((best, location), (_, index, _, exact))) = best.and_then(|best| {
+            let candidate = usize::try_from(best.0.match_rank)
                 .ok()
                 .and_then(|position| candidates().nth(position))?;
             Some((best, candidate))
@@ -1053,10 +1306,7 @@ impl Storage {
             (false, true) => MatchType::ExactRestore,
             (false, false) => MatchType::PrefixedRestore,
         };
-        Ok(Some(CacheEntryMatch {
-            entry: best.entry,
-            match_type,
-        }))
+        Ok(Some(Found::new(best.entry, match_type, location)))
     }
 
     /// Matches a cache entry and hands out a URL to download it from.
@@ -1067,18 +1317,17 @@ impl Storage {
     /// matching retried, so a valid candidate under another restore key still wins.
     pub(crate) async fn cache_entry_with_download_url(
         &self,
-        query: &CacheQuery,
+        query: &CacheQuery<'_>,
     ) -> Result<Option<DownloadUrlMatch>> {
         for _attempt in 0..MAX_DANGLING_PURGE_ATTEMPTS {
-            let Some(matched) = self.match_cache_entry(query).await? else {
+            let Some(Found {
+                entry, location, ..
+            }) = self.find_match(query).await?
+            else {
                 return Ok(None);
             };
-            let entry = matched.entry;
-            let location = storage_locations::Entity::find_by_id(entry.location_id.as_str())
-                .one(&self.db.reads)
-                .await?;
             let location = match location {
-                Some(location) if self.storage_has_data(&location).await? => location,
+                Some(located) if self.storage_has_data(&located).await? => located,
                 Some(_) | None => {
                     tracing::warn!(
                         entry_id = entry.id,
@@ -1097,7 +1346,7 @@ impl Storage {
             );
             let (true, Some(_), Adapter::Object(store)) = (
                 self.config.enable_direct_downloads,
-                whole_object(&location),
+                whole_object(location.location()),
                 self.adapter.as_ref(),
             ) else {
                 return Ok(Some(DownloadUrlMatch {
@@ -1110,8 +1359,8 @@ impl Storage {
             // outlives the signed URL by a margin, then sign.
             let url_ttl = self.config.direct_download_url_ttl;
             let expires_at = deadline(url_ttl.saturating_add(DIRECT_DOWNLOAD_LEASE_MARGIN));
-            let tx = self.db.pool.begin().await?;
-            let current = storage_locations::Entity::find_by_id(location.id.as_str())
+            let tx = self.db.begin().await?;
+            let current = storage_locations::Entity::find_by_id(location.location().id.as_str())
                 .lock_exclusive()
                 .one(&tx)
                 .await?
@@ -1146,12 +1395,13 @@ impl Storage {
         let Some(location) = location else {
             return Ok(LocationDeletion::Missing);
         };
-        let tx = self.db.pool.begin().await?;
+        let tx = self.db.begin().await?;
         let deletion = delete_storage_location_if_unread(&tx, id).await?;
         tx.commit().await?;
         if deletion != LocationDeletion::Deleted {
             return Ok(deletion);
         }
+        self.db.invalidate_cache_index();
         if let Err(error) = self.adapter.delete_folder(&location.folder_name).await {
             tracing::warn!(%error, id, "storage location data left as Orphaned Storage");
         }
@@ -1177,6 +1427,10 @@ fn capability_hash(capability: &str) -> String {
     base16ct::lower::encode_string(&Sha256::digest(capability))
 }
 
+/// The rank column of a lookup. A lookup also selects the storage location, so the entry's
+/// columns carry the `A_` prefix of the first of two selected models, and so must this.
+const RANK_COLUMN: &str = "A_matchRank";
+
 /// A cache entry with the position of the first match candidate it satisfies.
 #[derive(Debug, sea_orm::FromQueryResult)]
 struct RankedEntry {
@@ -1199,8 +1453,8 @@ async fn record_download(db: &impl ConnectionTrait, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Takes the Merge Lease and records the Merge as started; `None` while another worker holds it.
-/// Takes the Merge Lease of a location that is not merged yet. Checked under the lease, so a
+/// Takes the Merge Lease of a location that is not merged yet and records the Merge as started;
+/// `None` while another worker holds it. Checked under the lease, so a
 /// caller holding a stale snapshot cannot redo (and on failure roll back) a completed Merge.
 async fn claim_merge(db: &Db, id: &str) -> Result<Option<String>> {
     let Some(token) = acquire_merge_lease(db, id).await? else {
@@ -1265,7 +1519,7 @@ async fn run_merge(
 }
 
 async fn complete_merge(db: &Db, id: &str, token: &str) -> Result<()> {
-    let tx = db.pool.begin().await?;
+    let tx = db.begin().await?;
     let lease = merge_leases::Entity::find_by_id(id)
         .lock_exclusive()
         .one(&tx)
@@ -1282,6 +1536,7 @@ async fn complete_merge(db: &Db, id: &str, token: &str) -> Result<()> {
         .exec(&tx)
         .await?;
     tx.commit().await?;
+    db.invalidate_cache_index();
     Ok(())
 }
 
@@ -1299,6 +1554,7 @@ async fn roll_back_merge(db: &Db, id: &str, token: &str) -> Result<()> {
         .filter(Expr::exists(holds_lease))
         .exec(&db.pool)
         .await?;
+    db.invalidate_cache_index();
     Ok(())
 }
 

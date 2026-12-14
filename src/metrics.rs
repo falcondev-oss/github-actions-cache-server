@@ -9,7 +9,8 @@ use crate::error::Result;
 #[derive(Debug)]
 pub(crate) struct Metrics {
     registry: Registry,
-    requests: IntCounterVec,
+    hits: IntCounter,
+    misses: IntCounter,
     uploads: IntCounter,
     storage_bytes: IntGauge,
 }
@@ -36,10 +37,9 @@ impl Metrics {
             ),
             &["result"],
         )?;
-        // Materialise both series at 0 so dashboards see them before the first event.
-        for result in ["hit", "miss"] {
-            drop(requests.with_label_values(&[result]));
-        }
+        // Resolved once, which also materialises both series at 0 for dashboards.
+        let hits = requests.with_label_values(&["hit"]);
+        let misses = requests.with_label_values(&["miss"]);
         let uploads = IntCounter::new(
             "cache_uploads_total",
             "Cache uploads finalized into cache entries.",
@@ -48,23 +48,23 @@ impl Metrics {
             "cache_storage_bytes",
             "Total bytes of finalized cache payloads tracked across storage locations.",
         )?;
-        registry.register(Box::new(requests.clone()))?;
+        registry.register(Box::new(requests))?;
         registry.register(Box::new(uploads.clone()))?;
         registry.register(Box::new(storage_bytes.clone()))?;
         Ok(Self {
             registry,
-            requests,
+            hits,
+            misses,
             uploads,
             storage_bytes,
         })
     }
 
     pub(crate) fn record_lookup(&self, result: LookupResult) {
-        let label = match result {
-            LookupResult::Hit => "hit",
-            LookupResult::Miss => "miss",
-        };
-        self.requests.with_label_values(&[label]).inc();
+        match result {
+            LookupResult::Hit => self.hits.inc(),
+            LookupResult::Miss => self.misses.inc(),
+        }
     }
 
     pub(crate) fn record_upload(&self) {

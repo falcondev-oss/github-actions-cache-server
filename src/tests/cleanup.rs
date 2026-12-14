@@ -283,6 +283,7 @@ async fn location_cleanup_waits_for_an_active_merged_download() {
         .exec(&server.db().pool)
         .await
         .unwrap();
+    server.db().invalidate_cache_index();
     server
         .state
         .cleanup

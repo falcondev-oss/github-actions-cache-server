@@ -57,6 +57,7 @@ async fn a_merged_location_is_not_claimed_again() {
         .exec(&db.pool)
         .await
         .unwrap();
+    db.invalidate_cache_index();
 
     assert_eq!(
         claim_merge(db, &location.id).await.unwrap(),

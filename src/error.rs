@@ -7,6 +7,8 @@ pub(crate) enum Failure {
     Db(#[from] sea_orm::DbErr),
     #[error("database connection: {0}")]
     Connect(#[from] sqlx::Error),
+    #[error("database: {0}")]
+    Sqlite(#[from] rusqlite::Error),
     #[error("storage: {0}")]
     ObjectStore(#[from] object_store::Error),
     #[error("io: {0}")]

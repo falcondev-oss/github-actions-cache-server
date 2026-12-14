@@ -2,14 +2,19 @@
 
 mod entities;
 mod migrations;
+mod sqlite;
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::str::FromStr as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sea_orm::sea_query::{Alias, Expr, ExprTrait as _, Func, LikeExpr};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DbErr, EntityTrait as _, QuerySelect as _, RuntimeErr, SqlErr,
+    ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait as _,
+    QuerySelect as _, RuntimeErr, SqlErr, SqliteTransactionMode, TransactionOptions,
+    TransactionTrait as _,
 };
 use sha2::{Digest as _, Sha256};
 use sqlx::mysql::{MySqlConnectOptions, MySqlDatabaseError, MySqlPoolOptions};
@@ -20,6 +25,8 @@ pub(crate) use self::entities::storage_reader_leases::ReaderLeaseScope;
 pub(crate) use self::entities::{
     cache_entries, merge_leases, storage_locations, storage_reader_leases, uploads,
 };
+use self::sqlite::CacheIndexCell;
+pub(crate) use self::sqlite::{Promotion, Sqlite, StartDownload};
 use crate::config::{DbConfig, PostgresConnection, ServerConnection};
 use crate::error::{Failure, Result};
 
@@ -40,14 +47,16 @@ impl Dialect {
     pub(crate) fn starts_with(self, column: impl ColumnTrait, prefix: &str) -> Expr {
         match self {
             // A LIKE pattern bound as a parameter makes SQLite recompile the statement on every
-            // run, which cost half of a lookup; neither form can use an index here.
-            Self::Sqlite => Func::cust("substr")
-                .args([
-                    column.into_expr(),
-                    Expr::val(1),
-                    Expr::val(i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX)),
-                ])
-                .eq(prefix),
+            // run. A range compares text bytewise like `BINARY` collation, and an index serves
+            // it: UTF-8 sorts like code points, so every string with the prefix sorts before
+            // the prefix with its last code point bumped.
+            Self::Sqlite => {
+                let from = column.into_expr().gte(prefix);
+                match prefix_successor(prefix) {
+                    Some(until) => from.and(column.into_expr().lt(until)),
+                    None => from,
+                }
+            }
             // MySQL can serve a LIKE prefix from the key index. `!` escapes, since a backslash
             // literal reads differently under MySQL's `NO_BACKSLASH_ESCAPES`.
             Self::Postgres | Self::Mysql => {
@@ -71,21 +80,39 @@ impl Dialect {
     }
 }
 
-/// SQLite read connections; WAL readers don't block each other or the writer.
-const READ_CONNECTIONS: u32 = 8;
+/// The smallest string after every string starting with `prefix`; `None` when nothing is.
+pub(crate) fn prefix_successor(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        // UTF-8 can't encode surrogates, so the code point after them follows directly.
+        let next = match u32::from(last) {
+            0xD7FF => Some('\u{E000}'),
+            code => code.checked_add(1).and_then(char::from_u32),
+        };
+        if let Some(next) = next {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
 const SERVER_CONNECTIONS: u32 = 10;
 /// Longer than clients wait for a response; sqlx adds it to `Instant::now()`, so it must be finite.
 const SQLITE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(600);
 const IN_MEMORY: &str = ":memory:";
+/// How long a SQLite write waits for the other writer connection instead of failing.
+pub(crate) const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Connection pools plus the dialect their queries are rendered for.
 #[derive(Debug, Clone)]
 pub(crate) struct Db {
     pub(crate) pool: DatabaseConnection,
-    /// For reads outside a transaction. On SQLite these are separate read-only connections,
-    /// which WAL lets run alongside the single writer; elsewhere it is `pool`.
-    pub(crate) reads: DatabaseConnection,
     pub(crate) dialect: Dialect,
+    /// The file of a file-backed SQLite database, which [`Sqlite`] opens its writer on.
+    sqlite_file: Option<PathBuf>,
+    /// SQLite's cache entries in memory; unused elsewhere.
+    cache_index: Arc<CacheIndexCell>,
 }
 
 impl Db {
@@ -98,7 +125,7 @@ impl Db {
 
     /// Connects without migrating.
     async fn open(config: &DbConfig) -> Result<Self> {
-        let (pool, dialect, reads) = match config {
+        let (pool, dialect, sqlite_file) = match config {
             DbConfig::Postgres(connection) => {
                 let options = match connection {
                     PostgresConnection::Url(url) => PgConnectOptions::from_str(url)?,
@@ -124,9 +151,10 @@ impl Db {
                 (pool.into(), Dialect::Mysql, None)
             }
             DbConfig::Sqlite { path } => {
-                // SQLite allows one writer; a single connection serializes access the way the
-                // database expects instead of surfacing `SQLITE_BUSY` under load. A local file
-                // can't go stale, and pinging it on every checkout doubles the queue on it.
+                // SQLite allows one writer. A single connection serializes this pool's writes;
+                // the hot paths write through [`Sqlite`]'s own connection, and the busy timeout
+                // makes each wait for the other. A local file can't go stale, and pinging it on
+                // every checkout doubles the queue on it.
                 // On a disk slower than the uploads, every commit waits behind the page cache's
                 // writeback backlog, and the queue for the writer grows past sqlx's 30 s default.
                 // A request then waits for its turn instead of failing.
@@ -136,8 +164,8 @@ impl Db {
                         .acquire_timeout(SQLITE_ACQUIRE_TIMEOUT)
                 };
                 if path.as_os_str() == IN_MEMORY {
-                    // An in-memory database lives in its one connection, so it has no readers
-                    // and is gone once that connection closes.
+                    // An in-memory database lives in its one connection, so it has no
+                    // [`Sqlite`] writer and is gone once that connection closes.
                     let pool = pool_options()
                         .max_connections(1)
                         .min_connections(1)
@@ -153,13 +181,13 @@ impl Db {
                     {
                         tokio::fs::create_dir_all(parent).await?;
                     }
-                    let file = SqliteConnectOptions::new().filename(path);
                     // WAL commits append to the log and sync only at checkpoints, instead of
                     // syncing a rollback journal and the database on every commit. A crash can
-                    // lose the last commits, never consistency; a cache can afford that. The
-                    // journal mode is stored in the file, so read-only connections inherit it.
-                    let writer = file
-                        .clone()
+                    // lose the last commits, never consistency; a cache can afford that.
+                    // [`Sqlite`]'s writer connection uses the same settings.
+                    let writer = SqliteConnectOptions::new()
+                        .filename(path)
+                        .busy_timeout(SQLITE_BUSY_TIMEOUT)
                         .create_if_missing(true)
                         .journal_mode(SqliteJournalMode::Wal)
                         .synchronous(SqliteSynchronous::Normal)
@@ -171,19 +199,36 @@ impl Db {
                         .max_connections(1)
                         .connect_with(writer)
                         .await?;
-                    // Lazy: the writer has to create the file and switch it to WAL first.
-                    let reads = pool_options()
-                        .max_connections(READ_CONNECTIONS)
-                        .connect_lazy_with(file.read_only(true));
-                    (pool.into(), Dialect::Sqlite, Some(reads.into()))
+                    (pool.into(), Dialect::Sqlite, Some(path.clone()))
                 }
             }
         };
         Ok(Self {
-            reads: reads.unwrap_or_else(|| DatabaseConnection::clone(&pool)),
             pool,
             dialect,
+            sqlite_file,
+            cache_index: Arc::default(),
         })
+    }
+
+    /// Starts a transaction. On SQLite it takes the write lock up front: a transaction that
+    /// reads first can't upgrade to a write once [`Sqlite`]'s writer committed in between.
+    pub(crate) async fn begin(&self) -> Result<DatabaseTransaction, DbErr> {
+        let options = TransactionOptions {
+            sqlite_transaction_mode: (self.dialect == Dialect::Sqlite)
+                .then_some(SqliteTransactionMode::Immediate),
+            ..TransactionOptions::default()
+        };
+        self.pool.begin_with_options(options).await
+    }
+
+    /// Drops SQLite's in-memory cache index after a committed write to `cache_entries`,
+    /// `storage_locations` or `uploads`, so the next lookup reloads it. Call it after the commit: a
+    /// lookup reloading in between would read the old rows.
+    pub(crate) fn invalidate_cache_index(&self) {
+        if self.dialect == Dialect::Sqlite {
+            self.cache_index.invalidate();
+        }
     }
 
     /// Bytes of all stored data, from the recorded payload sizes.

@@ -5,11 +5,12 @@
 //! rebuild, so it is dropped and recreated, and storage is cleared with it.
 
 mod baseline;
+mod lookup_indexes;
 mod upload_capabilities;
 
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Order, Query, Table};
-use sea_orm::{ConnectionTrait as _, DatabaseTransaction, EntityTrait as _, TransactionTrait as _};
+use sea_orm::{ConnectionTrait as _, DatabaseTransaction, EntityTrait as _};
 use sea_orm_migration::{
     MigrationName as _, MigrationTrait, MigratorTrait, SchemaManager, seaql_migrations,
 };
@@ -24,6 +25,7 @@ impl MigratorTrait for Migrator {
         vec![
             Box::new(baseline::Migration),
             Box::new(upload_capabilities::Migration),
+            Box::new(lookup_indexes::Migration),
         ]
     }
 }
@@ -62,7 +64,7 @@ pub(super) async fn migrate(db: &Db) -> Result<bool> {
     tracing::info!("migrating database");
     // The transaction pins the connection holding the lock. MySQL commits DDL implicitly, so
     // there it doesn't make the run atomic.
-    let tx = db.pool.begin().await?;
+    let tx = db.begin().await?;
     let (lock, unlock) = match db.dialect {
         Dialect::Postgres => (
             Some(format!("select pg_advisory_xact_lock({POSTGRES_LOCK_ID})")),

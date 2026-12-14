@@ -286,6 +286,7 @@ async fn upload_requests_without_the_upload_capability_are_forbidden() {
         .exec(&server.db().pool)
         .await
         .unwrap();
+    server.db().invalidate_cache_index();
     assert_eq!(
         put(&[], Some(&capability)).await.unwrap().status(),
         403,
@@ -311,6 +312,7 @@ async fn a_part_whose_upload_is_deleted_mid_stream_is_not_recorded() {
             .exec(&db.pool)
             .await
             .unwrap();
+        db.invalidate_cache_index();
         Ok(axum::body::Bytes::from_static(b"payload"))
     });
     let recorded = storage
@@ -318,6 +320,50 @@ async fn a_part_whose_upload_is_deleted_mid_stream_is_not_recorded() {
         .await
         .unwrap();
     assert!(!recorded, "the part belongs to no upload any more");
+}
+
+#[tokio::test]
+async fn a_failed_last_part_abandons_the_upload_on_completion() {
+    let server = TestServer::start().await;
+    let storage = server.storage();
+    let key = "failed-last-part";
+    let CreatedUpload::Created { upload, .. } =
+        storage.create_upload(&identity(key)).await.unwrap()
+    else {
+        panic!("fresh key");
+    };
+    for index in [0, 1] {
+        assert!(
+            storage
+                .upload_part(&upload, index, byte_stream("part"), Some(4))
+                .await
+                .unwrap()
+        );
+    }
+    let failing = futures_util::stream::iter([
+        Ok(axum::body::Bytes::from_static(b"half")),
+        Err(std::io::Error::other("client went away")),
+    ]);
+    assert!(
+        storage
+            .upload_part(&upload, 2, futures_util::StreamExt::boxed(failing), None)
+            .await
+            .is_err(),
+        "the part fails"
+    );
+
+    assert!(
+        storage.complete_upload(&identity(key)).await.is_err(),
+        "an upload missing a part does not complete"
+    );
+    assert_eq!(matched_key(storage, &[key]).await, None, "no entry");
+    assert!(
+        matches!(
+            storage.create_upload(&identity(key)).await.unwrap(),
+            CreatedUpload::Created { .. }
+        ),
+        "the upload was abandoned"
+    );
 }
 
 #[tokio::test]
@@ -344,9 +390,13 @@ async fn matches_scopes_then_keys_then_exact_before_prefix() {
         .await;
     }
     let lookup = |keys: &[&str], scopes: &[&str]| {
-        let mut query = query(keys);
-        query.scopes = scopes.iter().map(|&scope| scope.to_owned()).collect();
+        let scopes: Vec<String> = scopes.iter().map(|&scope| scope.to_owned()).collect();
+        let query = query(keys);
         async move {
+            let query = crate::storage::CacheQuery {
+                scopes: &scopes,
+                ..query
+            };
             storage
                 .match_cache_entry(&query)
                 .await

@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::io;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -307,6 +308,7 @@ pub(crate) async fn insert_location(db: &Db, location: &StorageLocation) {
         .exec_without_returning(&db.pool)
         .await
         .unwrap();
+    db.invalidate_cache_index();
 }
 
 pub(crate) async fn insert_entry(db: &Db, entry: &CacheEntry) {
@@ -314,6 +316,7 @@ pub(crate) async fn insert_entry(db: &Db, entry: &CacheEntry) {
         .exec_without_returning(&db.pool)
         .await
         .unwrap();
+    db.invalidate_cache_index();
 }
 
 pub(crate) async fn find_location(db: &Db, id: &str) -> Option<StorageLocation> {
@@ -324,13 +327,14 @@ pub(crate) async fn find_location(db: &Db, id: &str) -> Option<StorageLocation> 
 }
 
 /// A lookup for `keys`, primary key first, in the default scope.
-pub(crate) fn query(keys: &[&str]) -> CacheQuery {
+pub(crate) fn query(keys: &[&str]) -> CacheQuery<'static> {
+    static SCOPES: LazyLock<[String; 1]> = LazyLock::new(|| [SCOPE.to_owned()]);
     CacheQuery {
         primary_key: keys[0].to_owned(),
         restore_keys: keys[1..].iter().map(|&key| key.to_owned()).collect(),
         version: VERSION.to_owned(),
-        scopes: vec![SCOPE.to_owned()],
-        repo_id: REPO_ID.to_owned(),
+        scopes: SCOPES.as_slice(),
+        repo_id: REPO_ID,
     }
 }
 

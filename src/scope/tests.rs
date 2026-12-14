@@ -149,17 +149,17 @@ fn permissions_are_bit_flags() {
         scope: scope.to_owned(),
         permission,
     };
-    let scope = CacheScope {
-        scopes: vec![grant("read", 1), grant("write", 2), grant("both", 3)],
-        repo_id: "1".to_owned(),
-    };
+    let scope = CacheScope::new(
+        &[grant("read", 1), grant("write", 2), grant("both", 3)],
+        "1".to_owned(),
+    );
     assert_eq!(
         scope.read_scopes(),
         ["both", "read"],
         "write-only scopes are not read"
     );
     assert_eq!(
-        scope.write_scope().map(|writable| writable.scope.as_str()),
+        scope.write_scope(),
         Some("write"),
         "read-only scopes are not written"
     );

@@ -278,8 +278,8 @@ async fn match_cache_entry(
         primary_key: query.primary_key,
         restore_keys: query.restore_keys,
         version: query.version,
-        scopes: query.scopes,
-        repo_id: query.repo_id,
+        scopes: &query.scopes,
+        repo_id: &query.repo_id,
     };
     if query.scopes.is_empty() {
         return Err(ApiError::bad_request(
@@ -335,6 +335,7 @@ async fn delete_cache_entry(
     cache_entries::Entity::delete_by_id(id)
         .exec(&state.storage.db.pool)
         .await?;
+    state.storage.db.invalidate_cache_index();
     state.cleanup.trigger(Task::StorageLocations);
     Ok(())
 }
@@ -367,6 +368,7 @@ async fn delete_cache_entries(
         .filter(filter.condition())
         .exec(&state.storage.db.pool)
         .await?;
+    state.storage.db.invalidate_cache_index();
     state.cleanup.trigger(Task::StorageLocations);
     Ok(())
 }

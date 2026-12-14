@@ -102,3 +102,24 @@ async fn does_not_retry_other_failures() {
     assert!(result.is_err(), "the failure is returned");
     assert_eq!(calls, 1, "no retry");
 }
+
+#[test]
+fn prefix_successors_bound_every_string_with_the_prefix() {
+    assert_eq!(prefix_successor("ab").as_deref(), Some("ac"), "last bumped");
+    assert_eq!(
+        prefix_successor("a\u{D7FF}").as_deref(),
+        Some("a\u{E000}"),
+        "surrogates skipped"
+    );
+    assert_eq!(
+        prefix_successor("a\u{10FFFF}").as_deref(),
+        Some("b"),
+        "a maximal last code point carries"
+    );
+    assert_eq!(prefix_successor("\u{10FFFF}"), None, "nothing follows");
+    assert_eq!(
+        prefix_successor(""),
+        None,
+        "everything has the empty prefix"
+    );
+}

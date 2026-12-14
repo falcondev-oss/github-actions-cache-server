@@ -9,7 +9,7 @@ use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, ExprTrait as _};
 use sea_orm::{
     ColumnTrait as _, Condition, EntityTrait as _, QueryFilter as _, QuerySelect as _,
-    QueryTrait as _, Select, TransactionTrait as _,
+    QueryTrait as _, Select,
 };
 use tokio::time::MissedTickBehavior;
 
@@ -252,6 +252,7 @@ impl Cleanup {
                 .await?;
             for (id, folder_name) in &stalled {
                 uploads::Entity::delete_by_id(*id).exec(&db.pool).await?;
+                db.invalidate_cache_index();
                 summary.deleted_uploads = summary.deleted_uploads.saturating_add(1);
                 match self.storage.adapter.delete_folder(folder_name).await {
                     Ok(deleted) => summary.reclaimed(deleted.objects, deleted.bytes),
@@ -276,12 +277,13 @@ impl Cleanup {
         loop {
             let locations = folders(query.clone()).all(&db.pool).await?;
             for (id, folder_name) in &locations {
-                let tx = db.pool.begin().await?;
+                let tx = db.begin().await?;
                 let deletion = delete_storage_location_if_unread(&tx, id).await?;
                 tx.commit().await?;
                 if deletion != LocationDeletion::Deleted {
                     continue;
                 }
+                db.invalidate_cache_index();
                 summary.deleted_locations = summary.deleted_locations.saturating_add(1);
                 match self.storage.adapter.delete_folder(folder_name).await {
                     Ok(reclaimed) => summary.reclaimed(reclaimed.objects, reclaimed.bytes),
@@ -338,12 +340,13 @@ impl Cleanup {
             let locations = folders(query.clone()).all(&db.pool).await?;
             let failures_before = failures.len();
             for (id, folder_name) in &locations {
-                let tx = db.pool.begin().await?;
+                let tx = db.begin().await?;
                 let claimed = claim_parts_deletion_if_unread(&tx, id).await?;
                 tx.commit().await?;
                 if !claimed {
                     continue;
                 }
+                db.invalidate_cache_index();
                 match self
                     .storage
                     .adapter
@@ -364,6 +367,7 @@ impl Cleanup {
                             .filter(storage_locations::COLUMN.id.eq(id))
                             .exec(&db.pool)
                             .await?;
+                        db.invalidate_cache_index();
                         summary.failed(failures, failure);
                     }
                 }
@@ -405,6 +409,9 @@ impl Cleanup {
             .exec(&db.pool)
             .await?
             .rows_affected;
+        if summary.updated > 0 {
+            db.invalidate_cache_index();
+        }
         merge_leases::Entity::delete_many()
             .filter(merge_leases::COLUMN.expires_at.lte(now))
             .exec(&db.pool)
