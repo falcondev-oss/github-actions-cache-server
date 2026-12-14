@@ -21,6 +21,6 @@ The cache server process needs read and write access to this path (and permissio
 
 The server streams each entry from its original parts, including on repeat downloads. It also reads merged files created by older versions. No migration is needed.
 
-While this server is serving downloads, it syncs uploads to disk every 8 MiB to limit writeback bursts that can stall reads on slow volumes.
+While downloads are active, the server syncs each upload to disk every 8 MiB and at the end of each part. This limits writeback bursts that can stall reads on slow volumes.
 
 The filesystem driver does not support direct downloads. `EAGER_MERGE` and `MAX_CONCURRENT_MERGES` have no effect.

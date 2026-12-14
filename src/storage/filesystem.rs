@@ -175,6 +175,10 @@ impl FilesystemAdapter {
                 }
             }
             file.flush().await?;
+            // Each Part is a separate file. Small Parts and tails can also pile up.
+            if remaining != WRITEBACK_BYTES && !self.downloads.is_empty() {
+                file.sync_data().await?;
+            }
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).await?;
             }
