@@ -25,21 +25,23 @@ fn parts() -> Vec<Vec<u8>> {
 }
 
 async fn merged_entry(server: &TestServer) -> (StorageLocation, Vec<u8>) {
-    let location = save_parts(
-        server.storage(),
-        &uuid::Uuid::new_v4().to_string(),
-        &parts(),
-    )
-    .await;
-    let first = server
-        .storage()
-        .download(&location.id, None)
+    // Existing filesystem entries can have only the merged file left.
+    let folder = uuid::Uuid::new_v4().to_string();
+    let mut location = merged_location(&folder);
+    let data = parts().concat();
+    location.size_bytes = Some(i64::try_from(data.len()).unwrap());
+    server
+        .adapter()
+        .upload_stream(
+            &format!("{folder}/merged"),
+            super::harness::byte_stream(data.clone()),
+            crate::storage::UploadKind::Merged { length: None },
+        )
         .await
-        .unwrap()
         .unwrap();
-    read_all(first.stream).await.unwrap();
-    server.storage().wait_for_ongoing_merges().await;
-    (location, parts().concat())
+    insert_location(server.db(), &location).await;
+    insert_entry(server.db(), &entry("merged", &location.id, now_ms())).await;
+    (location, data)
 }
 
 async fn get(server: &TestServer, id: &str, range: Option<&str>) -> reqwest::Response {
@@ -229,11 +231,39 @@ async fn an_empty_entry_ignores_ranges_on_every_backend() {
 }
 
 #[tokio::test]
-async fn eager_merge_writes_the_merged_object_at_completion() {
+async fn a_range_on_an_empty_multipart_entry_does_not_start_a_merge() {
+    let server = TestServer::start().await;
+    let location = save_parts(server.storage(), "empty-parts", &[Vec::new(), Vec::new()]).await;
+    let response = get(&server, &location.id, Some("bytes=0-")).await;
+    assert_eq!(response.status(), 200);
+    assert!(response.bytes().await.unwrap().is_empty());
+    server.storage().wait_for_ongoing_merges().await;
+    assert!(
+        find_location(server.db(), &location.id)
+            .await
+            .unwrap()
+            .merged_at
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn eager_merge_only_merges_object_storage() {
     let eager = TestServer::with(&[("EAGER_MERGE", "true")]).await;
     let location = save_parts(eager.storage(), "eager", &parts()).await;
     eager.storage().wait_for_ongoing_merges().await;
     let current = find_location(eager.db(), &location.id).await.unwrap();
+    if storage_driver() == "filesystem" {
+        assert!(current.merged_at.is_none());
+        let response = get(&eager, &location.id, None).await;
+        let expected = parts().concat();
+        assert_eq!(
+            response.content_length(),
+            Some(u64::try_from(expected.len()).unwrap())
+        );
+        assert_eq!(response.bytes().await.unwrap(), expected);
+        return;
+    }
     assert!(current.merged_at.is_some(), "merge completed");
     let merged = eager
         .adapter()

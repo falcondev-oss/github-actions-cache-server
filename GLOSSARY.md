@@ -41,7 +41,7 @@ The random secret in an Upload's URL that authorizes storing its Parts. Only its
 The stored data belonging to a Cache Entry.
 
 **Part**:
-A segment of cache data stored before its merged representation has been created.
+A segment of cache data. The filesystem driver serves Parts directly. Object storage drivers can combine them into a single object.
 
 **Merge**:
 The creation of a cache's consolidated stored representation from its Parts.

@@ -31,7 +31,7 @@ On S3 compatible storage (RustFS on the same host): 1172 MiB/s uploads, 970 MiB/
 - Each image runs as a container on a fresh Docker volume. Cleanup jobs are off, and token validation is skipped, so the numbers measure the server and not GitHub's key endpoint.
 - A protocol client sends the same requests as `@actions/cache`: Twirp calls for lookups, reservations and commits, and 32 MiB blocks for uploads.
 - **Upload:** 8 entries of 128 MiB in parallel, like a build matrix.
-- **First and later download:** all 8 entries, before and after the merge.
+- **First and later download:** all 8 entries twice, with a 3-second pause between runs. Both versions in the table merged parts on first read. Current filesystem builds stream parts on both reads.
 - **Lookups:** 5,000 lookups at 64 concurrent.
 - **Small save+restore:** 300 entries of 256 KiB at 32 concurrent.
 - CPU time comes from `cpu.stat` and memory from `memory.stat anon` (page cache excluded) in each container's cgroup, sampled every 10 ms.

@@ -80,6 +80,23 @@ async fn uploads_atomically_and_serves_ranges() {
 }
 
 #[tokio::test]
+async fn writeback_boundaries_preserve_upload_bytes() {
+    let (dir, adapter) = adapter().await;
+    let _reader = adapter.downloads.token();
+    let body = axum::body::Bytes::from(vec![42; WRITEBACK_BYTES]);
+    let chunks = stream::iter([
+        Ok(axum::body::Bytes::from_static(b"start")),
+        Ok(body.clone()),
+    ]);
+    adapter
+        .upload_stream("f/parts/0", chunks.boxed())
+        .await
+        .unwrap();
+    let uploaded = fs::read(dir.path().join("f/parts/0")).await.unwrap();
+    assert_eq!(uploaded, [b"start".as_slice(), &body].concat());
+}
+
+#[tokio::test]
 async fn deletes_folders_and_top_level_files() {
     let (dir, adapter) = adapter().await;
     adapter

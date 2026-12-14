@@ -37,9 +37,9 @@ config:
   directDownloadUrlTtlSeconds: 600
 
   # -- Merge cache parts right after upload instead of on first download, so
-  # the first restore can be a direct download. On object storage the parts
-  # stream through the server; on the filesystem the merge is a kernel copy.
-  # Doubles storage per entry until the parts cleanup job runs.
+  # the first restore can be a direct download. The filesystem driver ignores
+  # both merge settings and serves the original parts.
+  # On object storage, merging doubles storage until the parts cleanup job runs.
   eagerMerge: false
 
   # -- Merges one process runs at once, eager or lazy. Beyond it, restores stream the parts and a later download merges.
