@@ -154,7 +154,10 @@ impl Adapter {
             StorageConfig::Filesystem { path } => {
                 Ok(Self::Filesystem(FilesystemAdapter::new(path).await?))
             }
-            StorageConfig::S3 { .. } | StorageConfig::Gcs { .. } | StorageConfig::AzBlob { .. } => {
+            StorageConfig::Oss(_)
+            | StorageConfig::S3 { .. }
+            | StorageConfig::Gcs { .. }
+            | StorageConfig::AzBlob { .. } => {
                 Ok(Self::Object(ObjectAdapter::from_config(config).await?))
             }
         }
@@ -165,12 +168,12 @@ impl Adapter {
     pub(crate) async fn isolated(config: &StorageConfig, prefix: &str) -> Result<Self> {
         match config {
             StorageConfig::Filesystem { .. } => Self::from_config(config).await,
-            StorageConfig::S3 { .. } | StorageConfig::Gcs { .. } | StorageConfig::AzBlob { .. } => {
-                Ok(Self::Object(
-                    ObjectAdapter::with_prefix(config, object_store::path::Path::from(prefix))
-                        .await?,
-                ))
-            }
+            StorageConfig::Oss(_)
+            | StorageConfig::S3 { .. }
+            | StorageConfig::Gcs { .. }
+            | StorageConfig::AzBlob { .. } => Ok(Self::Object(
+                ObjectAdapter::with_prefix(config, object_store::path::Path::from(prefix)).await?,
+            )),
         }
     }
 
