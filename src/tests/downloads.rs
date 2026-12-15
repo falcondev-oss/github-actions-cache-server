@@ -483,3 +483,54 @@ async fn closes_a_download_whose_client_stopped_reading() {
         "the client sees a failed download, not a complete one"
     );
 }
+
+#[tokio::test]
+async fn s3_direct_ranges_cross_part_boundaries_after_merge() {
+    // OSS uses the same S3 signer and download path.
+    if storage_driver() != "s3" {
+        return;
+    }
+    let server = TestServer::with(&[
+        ("ENABLE_DIRECT_DOWNLOADS", "true"),
+        (
+            "UNSAFE_ALLOW_DIRECT_DOWNLOADS_WITHOUT_TOKEN_VALIDATION",
+            "true",
+        ),
+    ])
+    .await;
+    let storage = server.storage();
+    let lookup = async |key: &str| {
+        storage
+            .cache_entry_with_download_url(&query(&[key]))
+            .await
+            .unwrap()
+            .unwrap()
+            .download_url
+    };
+    for (key, chunks) in [
+        ("single", vec![b"abcdef".to_vec()]),
+        ("multi", vec![b"abc".to_vec(), b"def".to_vec()]),
+    ] {
+        let location = save_parts(storage, key, &chunks).await;
+        let proxy = format!("{}/download/{}", server.url, location.id);
+        if chunks.len() > 1 {
+            let url = lookup(key).await;
+            assert_eq!(url, proxy);
+            assert_eq!(
+                reqwest::get(url).await.unwrap().bytes().await.unwrap(),
+                "abcdef"
+            );
+            storage.wait_for_ongoing_merges().await;
+        }
+        let url = lookup(key).await;
+        assert_ne!(url, proxy);
+        let response = reqwest::Client::new()
+            .get(url)
+            .header("Range", "bytes=2-3")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.bytes().await.unwrap(), "cd");
+    }
+}
