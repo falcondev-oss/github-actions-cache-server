@@ -1,7 +1,6 @@
 use futures_util::stream;
 
 use super::*;
-use crate::storage::adapter::{EndPosition, StartPosition};
 
 async fn adapter() -> (tempfile::TempDir, FilesystemAdapter) {
     let dir = tempfile::tempdir().unwrap();
@@ -45,20 +44,14 @@ async fn uploads_atomically_and_serves_ranges() {
     assert_eq!(whole.extent, Extent::Whole { size: 11 }, "size is reported");
     assert_eq!(read_all(whole.stream).await, b"hello world", "whole object");
 
-    let range = RangeRequest {
-        start: StartPosition::Index(6),
-        end: EndPosition::Index(100),
-    };
+    let range = RangeRequest::Indexed(6, 100);
     let ranged = adapter
         .download_stream("f/parts/0", Some(range))
         .await
         .unwrap();
     assert_eq!(read_all(ranged.stream).await, b"world", "clamped range");
 
-    let past = RangeRequest {
-        start: StartPosition::Index(11),
-        end: EndPosition::LastByte,
-    };
+    let past = RangeRequest::FromStart(11);
     assert!(
         matches!(
             adapter.download_stream("f/parts/0", Some(past)).await,
@@ -84,6 +77,23 @@ async fn uploads_atomically_and_serves_ranges() {
     );
     let folders = adapter.list_storage_folders().await.unwrap();
     assert_eq!(folders.len(), 1, "no temp entry is left behind");
+}
+
+#[tokio::test]
+async fn writeback_boundaries_preserve_upload_bytes() {
+    let (dir, adapter) = adapter().await;
+    let _reader = adapter.downloads.token();
+    let body = axum::body::Bytes::from(vec![42; WRITEBACK_BYTES]);
+    let chunks = stream::iter([
+        Ok(axum::body::Bytes::from_static(b"start")),
+        Ok(body.clone()),
+    ]);
+    adapter
+        .upload_stream("f/parts/0", chunks.boxed())
+        .await
+        .unwrap();
+    let uploaded = fs::read(dir.path().join("f/parts/0")).await.unwrap();
+    assert_eq!(uploaded, [b"start".as_slice(), &body].concat());
 }
 
 #[tokio::test]

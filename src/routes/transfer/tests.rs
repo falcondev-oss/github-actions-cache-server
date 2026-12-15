@@ -26,26 +26,13 @@ fn parses_single_ranges() {
     };
     assert_eq!(
         range("bytes=5-9"),
-        Some(RangeRequest {
-            start: StartPosition::Index(5),
-            end: EndPosition::Index(9),
-        }),
+        Some(RangeRequest::Indexed(5, 9)),
         "bounded"
     );
-    assert_eq!(
-        range("bytes=-5"),
-        Some(RangeRequest {
-            start: StartPosition::FromLast(5),
-            end: EndPosition::LastByte,
-        }),
-        "suffix"
-    );
+    assert_eq!(range("bytes=-5"), Some(RangeRequest::FromLast(5)), "suffix");
     assert_eq!(
         range(" Bytes=5-"),
-        Some(RangeRequest {
-            start: StartPosition::Index(5),
-            end: EndPosition::LastByte,
-        }),
+        Some(RangeRequest::FromStart(5)),
         "case-insensitive unit"
     );
     assert_eq!(range("bytes=0-1,4-5"), None, "multi-range is served whole");
@@ -62,10 +49,7 @@ fn x_ms_range_wins_over_range() {
         }
         parse_range(&headers)
     };
-    let from_100 = Some(RangeRequest {
-        start: StartPosition::Index(100),
-        end: EndPosition::LastByte,
-    });
+    let from_100 = Some(RangeRequest::FromStart(100));
     assert_eq!(
         from(&[("x-ms-range", "bytes=100-")]),
         from_100,

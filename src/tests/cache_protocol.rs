@@ -14,7 +14,7 @@ fn payload(size: usize) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn saves_and_restores_unmerged_then_merged() {
+async fn saves_and_restores_single_and_multipart_entries() {
     let server = TestServer::start().await;
     let client = server.client();
     for size in [1, 300_000] {
@@ -22,7 +22,6 @@ async fn saves_and_restores_unmerged_then_merged() {
         let data = payload(size);
         client.save(&key, &data, 64 * 1024).await;
 
-        // The first restore streams the Parts and merges them on the way.
         let first = client.restore(&key, &[]).await;
         assert_eq!(
             first,
@@ -31,16 +30,16 @@ async fn saves_and_restores_unmerged_then_merged() {
         );
         server.storage().wait_for_ongoing_merges().await;
 
-        let merged = client
+        let matched = client
             .restore("missing-primary", &["roundtrip-"])
             .await
             .unwrap();
         assert!(
-            merged.0.starts_with("roundtrip-"),
+            matched.0.starts_with("roundtrip-"),
             "restore key prefix matches"
         );
         let latest = client.restore(&key, &[]).await;
-        assert_eq!(latest, Some((key, data)), "restored from the merged object");
+        assert_eq!(latest, Some((key, data)), "restored again");
     }
 }
 
@@ -49,33 +48,33 @@ async fn dangling_entries_are_misses_after_storage_is_wiped() {
     let server = TestServer::start().await;
     let client = server.client();
 
-    client.save("wiped-before-merge", b"data", 1024).await;
+    client.save("wiped-before-restore", b"data", 1024).await;
     server.adapter().clear().await.unwrap();
     assert_eq!(
-        client.restore("wiped-before-merge", &[]).await,
+        client.restore("wiped-before-restore", &[]).await,
         None,
         "unmerged parts gone"
     );
     assert_eq!(
-        client.restore("wiped-before-merge", &[]).await,
+        client.restore("wiped-before-restore", &[]).await,
         None,
         "entry was purged"
     );
 
-    client.save("wiped-after-merge", b"data", 1024).await;
+    client.save("wiped-after-restore", b"data", 1024).await;
     assert!(
-        client.restore("wiped-after-merge", &[]).await.is_some(),
-        "hit merges"
+        client.restore("wiped-after-restore", &[]).await.is_some(),
+        "first restore"
     );
     server.storage().wait_for_ongoing_merges().await;
     server.adapter().clear().await.unwrap();
     assert_eq!(
-        client.restore("wiped-after-merge", &[]).await,
+        client.restore("wiped-after-restore", &[]).await,
         None,
-        "merged object gone"
+        "restored data gone"
     );
     assert_eq!(
-        client.restore("wiped-after-merge", &[]).await,
+        client.restore("wiped-after-restore", &[]).await,
         None,
         "entry was purged"
     );

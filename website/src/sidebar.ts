@@ -19,6 +19,7 @@ export const sections = [
       'storage-drivers',
       'storage-drivers/file-system',
       'storage-drivers/s3',
+      'storage-drivers/alibaba-cloud-oss',
       'storage-drivers/google-cloud-storage',
       'storage-drivers/azure-blob-storage',
     ],

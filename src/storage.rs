@@ -27,12 +27,12 @@ use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use utoipa::ToSchema;
 
 pub(crate) use self::adapter::{
-    Adapter, ByteStream, DownloadStream, EndPosition, Extent, RangeRequest, StartPosition,
-    UploadKind,
+    Adapter, ByteStream, DownloadStream, Extent, RangeRequest, UploadKind,
 };
 use self::adapter::{ReadError, clamp_range};
 use self::leases::{
@@ -191,10 +191,7 @@ fn stream_parts(
         .then(move |index| {
             let adapter = Arc::clone(&adapter);
             let name = part_object(&folder, index);
-            let range = (index == first && skip > 0).then_some(RangeRequest {
-                start: StartPosition::Index(skip),
-                end: EndPosition::LastByte,
-            });
+            let range = (index == first && skip > 0).then_some(RangeRequest::FromStart(skip));
             async move {
                 adapter
                     .download_stream(&name, range)
@@ -229,6 +226,8 @@ fn take_bytes(stream: ByteStream, len: u64) -> ByteStream {
 struct LeaseGuard {
     db: Db,
     lease_id: String,
+    /// Pace filesystem uploads for the whole download, including gaps between Parts.
+    _filesystem_reader: Option<TaskTrackerToken>,
     /// Completes once the lease is lost.
     renewal: AbortOnDropHandle<()>,
 }
@@ -373,6 +372,10 @@ impl Storage {
         let guard = LeaseGuard {
             db: self.db.clone(),
             lease_id,
+            _filesystem_reader: match self.adapter.as_ref() {
+                Adapter::Filesystem(filesystem) => Some(filesystem.downloads.token()),
+                Adapter::Object(_) => None,
+            },
             renewal,
         };
         stream::unfold(Some((stream, guard)), |state| async move {
@@ -402,7 +405,7 @@ impl Storage {
             .collect()
     }
 
-    async fn download_location(
+    async fn open_location(
         &self,
         location: &StorageLocation,
         range: Option<RangeRequest>,
@@ -416,12 +419,22 @@ impl Storage {
             .iter()
             .fold(0_u64, |total, &part| total.saturating_add(part));
         let Some(range) = range.filter(|_| size > 0) else {
-            // An unmerged entry is concatenated from its Parts as it is read. Only an empty entry
-            // ignores a range, like an empty object does.
-            return Ok(DownloadStream {
-                stream: stream_parts(adapter, location, 0, 0),
-                extent: Extent::Unsized,
-            });
+            let parts = stream_parts(adapter, location, 0, 0);
+            return match self.adapter.as_ref() {
+                Adapter::Filesystem(_) => Ok(DownloadStream {
+                    stream: parts,
+                    extent: Extent::Whole { size },
+                }),
+                Adapter::Object(_) => Ok(DownloadStream {
+                    // An empty entry ignores the range but still skips the Merge.
+                    stream: if range.is_some() {
+                        parts
+                    } else {
+                        self.merge_on_read(location, parts).await?
+                    },
+                    extent: Extent::Unsized,
+                }),
+            };
         };
         // Never the whole entry under a 200: the Azure SDK takes any 200 body as the bytes from
         // the offset it asked for.
@@ -541,48 +554,20 @@ impl Storage {
         Ok(true)
     }
 
-    /// Like [`Self::start_merge`], but claims the Merge Lease in the background too, for callers
-    /// that don't wait on the Merge.
-    fn start_merge_detached(
+    /// Writes the merged object from either an eager read or the first download.
+    fn write_merge(
         &self,
         location: &StorageLocation,
-        write: BoxFuture<'static, Result<()>>,
-    ) {
-        let Ok(slot) = Arc::clone(&self.merge_slots).try_acquire_owned() else {
-            return;
-        };
-        let (db, id) = (self.db.clone(), location.id.clone());
-        drop(self.merges.spawn(async move {
-            match claim_merge(&db, &id).await {
-                Ok(Some(token)) => run_merge(db, id, token, write, slot).await,
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, storage_location_id = id, "failed to start merge");
-                }
-            }
-        }));
-    }
-
-    /// Writes `{folder}/merged` from a location's Parts.
-    fn merge_parts(&self, location: &StorageLocation) -> BoxFuture<'static, Result<()>> {
+        parts: ByteStream,
+    ) -> BoxFuture<'static, Result<()>> {
         let adapter = Arc::clone(&self.adapter);
         let merged = merged_object(&location.folder_name);
-        let part_stream = stream_parts(Arc::clone(&adapter), location, 0, 0);
         let kind = UploadKind::Merged {
             length: location
                 .size_bytes
                 .and_then(|size| u64::try_from(size).ok()),
         };
-        let parts: Vec<String> = (0..location.part_count)
-            .map(|index| part_object(&location.folder_name, index))
-            .collect();
-        async move {
-            match adapter.as_ref() {
-                Adapter::Filesystem(filesystem) => filesystem.concat(&parts, &merged).await,
-                Adapter::Object(_) => adapter.upload_stream(&merged, part_stream, kind).await,
-            }
-        }
-        .boxed()
+        async move { adapter.upload_stream(&merged, parts, kind).await }.boxed()
     }
 
     /// Checks `capability` against the one the upload was created with.
@@ -711,11 +696,11 @@ impl Storage {
             );
             return Err(self.abandon_upload(&upload, reason).await);
         }
-        let parts = self
+        let part_sizes = self
             .adapter
             .list_folder(&parts_folder(&upload.folder_name))
             .await?;
-        let part_count = i32::try_from(parts.len()).unwrap_or(i32::MAX);
+        let part_count = i32::try_from(part_sizes.len()).unwrap_or(i32::MAX);
         if part_count != upload.finished_part_upload_count {
             let reason = format!(
                 "Uploaded part count does not match actual part count in storage (expected {} but \
@@ -724,7 +709,7 @@ impl Storage {
             );
             return Err(self.abandon_upload(&upload, reason).await);
         }
-        let size_bytes = parts
+        let size_bytes = part_sizes
             .values()
             .fold(0_u64, |total, bytes| total.saturating_add(*bytes));
         let location = StorageLocation {
@@ -743,11 +728,15 @@ impl Storage {
         if let Err(error) = self.enforce_storage_budget().await {
             tracing::warn!(%error, "Capacity-based Eviction failed after upload completion");
         }
-        if self.config.eager_merge && whole_object(&location).is_none() {
+        if self.config.eager_merge
+            && matches!(self.adapter.as_ref(), Adapter::Object(_))
+            && whole_object(&location).is_none()
+        {
+            let parts = stream_parts(Arc::clone(&self.adapter), &location, 0, 0);
             // Eager Merge: only the lease acquisition is awaited; the Merge itself
             // runs in the background.
             if let Err(error) = self
-                .start_merge(&location, self.merge_parts(&location))
+                .start_merge(&location, self.write_merge(&location, parts))
                 .await
             {
                 tracing::warn!(%error, "Eager Merge failed to start after upload completion");
@@ -922,54 +911,24 @@ impl Storage {
         unserved
     }
 
-    /// Streams a leased location, merging its Parts on the fly when no Merge has happened yet.
-    async fn open_location(
+    /// Object storage is read once and teed into the response and the Merge.
+    async fn merge_on_read(
         &self,
         location: &StorageLocation,
-        range: Option<RangeRequest>,
-    ) -> Result<DownloadStream, ReadError> {
-        // A ranged read serves its slice from the Parts and leaves the Merge to a whole read.
-        if whole_object(location).is_some() || range.is_some() {
-            return self.download_location(location, range).await;
-        }
-        self.part_sizes(location).await?;
-
-        // Local Parts are cheap to read twice, so the client reads them at its own pace while
-        // the Merge copies them in the background.
-        if let Adapter::Filesystem(_) = self.adapter.as_ref() {
-            self.start_merge_detached(location, self.merge_parts(location));
-            return self.download_location(location, None).await;
-        }
-        // Object storage is read once and teed into the response and the Merge.
+        parts: ByteStream,
+    ) -> Result<ByteStream> {
         let (merger_sender, merger_receiver) = mpsc::channel(1);
-        let write = {
-            let adapter = Arc::clone(&self.adapter);
-            let merged = merged_object(&location.folder_name);
-            let kind = UploadKind::Merged {
-                length: location
-                    .size_bytes
-                    .and_then(|size| u64::try_from(size).ok()),
-            };
-            async move {
-                adapter
-                    .upload_stream(&merged, ReceiverStream::new(merger_receiver).boxed(), kind)
-                    .await
-            }
-            .boxed()
-        };
+        let write = self.write_merge(location, ReceiverStream::new(merger_receiver).boxed());
         if !self.start_merge(location, write).await? {
-            return self.download_location(location, None).await;
+            return Ok(parts);
         }
         let (response_sender, response_receiver) = mpsc::channel(1);
         drop(tokio::spawn(pump_parts(
-            stream_parts(Arc::clone(&self.adapter), location, 0, 0),
+            parts,
             response_sender,
             merger_sender,
         )));
-        Ok(DownloadStream {
-            stream: ReceiverStream::new(response_receiver).boxed(),
-            extent: Extent::Unsized,
-        })
+        Ok(ReceiverStream::new(response_receiver).boxed())
     }
 
     /// Matches like GitHub: scopes in order; within a scope the primary key, then each restore
@@ -1178,7 +1137,7 @@ fn random_capability() -> Result<String> {
 }
 
 fn capability_hash(capability: &str) -> String {
-    format!("{:x}", Sha256::digest(capability))
+    base16ct::lower::encode_string(&Sha256::digest(capability))
 }
 
 /// A cache entry with the position of the first match candidate it satisfies.

@@ -11,7 +11,7 @@ use super::harness::{
 use crate::cleanup::{CleanupSummary, Task, reconcile_orphaned_storage};
 use crate::db::{StorageLocation, now_ms, uploads};
 use crate::error::{Failure, Result};
-use crate::storage::{AuthorizedUpload, CreatedUpload, EndPosition, RangeRequest, StartPosition};
+use crate::storage::{AuthorizedUpload, CreatedUpload, RangeRequest};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -207,7 +207,7 @@ async fn retention_drains_more_than_one_page() {
 }
 
 #[tokio::test]
-async fn part_cleanup_waits_for_an_active_parts_download() {
+async fn part_cleanup_requires_a_merge_and_no_active_readers() {
     let server = TestServer::start().await;
     let location = save_parts(
         server.storage(),
@@ -218,35 +218,15 @@ async fn part_cleanup_waits_for_an_active_parts_download() {
     let storage = server.storage();
     // Ranged, and opened before the Merge can finish, so it reads the Parts on every backend.
     let reading_parts = storage
-        .download(
-            &location.id,
-            Some(RangeRequest {
-                start: StartPosition::Index(0),
-                end: EndPosition::LastByte,
-            }),
-        )
+        .download(&location.id, Some(RangeRequest::FromStart(0)))
         .await
         .unwrap()
         .unwrap();
-    let merging = storage.download(&location.id, None).await.unwrap().unwrap();
-    read_all(merging.stream).await.unwrap();
+    let full = storage.download(&location.id, None).await.unwrap().unwrap();
+    read_all(full.stream).await.unwrap();
     storage.wait_for_ongoing_merges().await;
 
-    server
-        .state
-        .cleanup
-        .run(Task::Parts)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        part_count(&server, &location.folder_name).await,
-        2,
-        "parts are still being read"
-    );
-
-    read_all(reading_parts.stream).await.unwrap();
-    eventually(|| async {
+    let cleanup_and_count = || async {
         server
             .state
             .cleanup
@@ -254,15 +234,25 @@ async fn part_cleanup_waits_for_an_active_parts_download() {
             .await
             .unwrap()
             .unwrap();
-        part_count(&server, &location.folder_name).await == 0
-    })
-    .await;
-    let merged = storage.download(&location.id, None).await.unwrap().unwrap();
-    assert_eq!(
-        read_all(merged.stream).await.unwrap(),
-        b"cache-data",
-        "served from the merge"
-    );
+        part_count(&server, &location.folder_name).await
+    };
+    assert_eq!(cleanup_and_count().await, 2, "parts are still being read");
+
+    read_all(reading_parts.stream).await.unwrap();
+    if storage_driver() == "filesystem" {
+        assert_eq!(cleanup_and_count().await, 2);
+        assert!(
+            find_location(server.db(), &location.id)
+                .await
+                .unwrap()
+                .merged_at
+                .is_none()
+        );
+    } else {
+        eventually(|| async { cleanup_and_count().await == 0 }).await;
+    }
+    let restored = storage.download(&location.id, None).await.unwrap().unwrap();
+    assert_eq!(read_all(restored.stream).await.unwrap(), b"cache-data");
 }
 
 #[tokio::test]

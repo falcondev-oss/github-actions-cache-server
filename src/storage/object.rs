@@ -1,4 +1,4 @@
-//! Storage on S3, Google Cloud Storage or Azure Blob Storage via `object_store`.
+//! Storage on S3, Alibaba Cloud OSS, Google Cloud Storage or Azure Blob Storage via `object_store`.
 
 use std::collections::HashMap;
 use std::io;
@@ -9,9 +9,9 @@ use axum::http::Method;
 use axum::http::header::CONTENT_LENGTH;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
-use object_store::azure::{AzureConfigKey, MicrosoftAzure, MicrosoftAzureBuilder};
+use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
 use object_store::buffered::BufWriter;
-use object_store::gcp::{GoogleCloudStorage, GoogleCloudStorageBuilder};
+use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::path::Path;
 use object_store::signer::Signer;
 use object_store::{ClientOptions, GetOptions, GetRange, ObjectStore, ObjectStoreExt as _};
@@ -21,7 +21,7 @@ use super::adapter::{
     ByteStream, DownloadStream, Extent, RangeRequest, ReadError, StorageDeletion, StorageFolder,
     UploadKind, clamp_range,
 };
-use crate::config::{AzBlobAuth, StorageConfig};
+use crate::config::{AzBlobAuth, OssConfig, StorageConfig};
 use crate::error::{Failure, Result};
 
 /// Every object lives below this prefix, shared with the original implementation.
@@ -174,6 +174,38 @@ fn azure_from_connection_string(
     Ok(builder)
 }
 
+fn oss_store(config: &OssConfig) -> Result<AmazonS3> {
+    // OSS only accepts virtual-hosted requests. Keep ambient AWS settings out of this client.
+    let network = if config.public_endpoint {
+        ""
+    } else {
+        "-internal"
+    };
+    let endpoint = format!(
+        "https://{}.s3.oss-{}{network}.aliyuncs.com",
+        config.bucket, config.region
+    );
+    let mut builder = AmazonS3Builder::new()
+        .with_bucket_name(&config.bucket)
+        .with_region(&config.region)
+        .with_virtual_hosted_style_request(true)
+        .with_endpoint(endpoint)
+        .with_client_options(client_options(READ_TIMEOUT))
+        .with_access_key_id(&config.access_key_id)
+        .with_secret_access_key(&config.access_key_secret);
+    if let Some(token) = &config.security_token {
+        builder = builder.with_token(token);
+    }
+    Ok(builder.build()?)
+}
+
+fn store_and_signer<T: ObjectStore + Signer + 'static>(
+    store: T,
+) -> (Arc<dyn ObjectStore>, Arc<dyn Signer>) {
+    let store = Arc::new(store);
+    (Arc::<T>::clone(&store), store)
+}
+
 const fn not_found(error: &object_store::Error) -> bool {
     matches!(error, object_store::Error::NotFound { .. })
 }
@@ -187,7 +219,8 @@ impl ObjectAdapter {
     pub(crate) async fn with_prefix(config: &StorageConfig, prefix: Path) -> Result<Self> {
         let mut put_headers: &'static [(&'static str, &'static str)] = &[];
         let mut read_timeout = READ_TIMEOUT;
-        let (store, signer): (Arc<dyn ObjectStore>, Arc<dyn Signer>) = match config {
+        let (store, signer) = match config {
+            StorageConfig::Oss(config) => store_and_signer(oss_store(config)?),
             StorageConfig::S3 {
                 bucket,
                 socket_timeout,
@@ -213,8 +246,7 @@ impl ObjectAdapter {
                 if let Some(secret) = secret_access_key {
                     builder = builder.with_secret_access_key(secret);
                 }
-                let store = Arc::new(builder.build()?);
-                (Arc::<AmazonS3>::clone(&store), store)
+                store_and_signer(builder.build()?)
             }
             StorageConfig::Gcs {
                 bucket,
@@ -235,8 +267,7 @@ impl ObjectAdapter {
                                 .with_allow_http(endpoint.scheme() == "http"),
                         );
                 }
-                let store = Arc::new(builder.build()?);
-                (Arc::<GoogleCloudStorage>::clone(&store), store)
+                store_and_signer(builder.build()?)
             }
             StorageConfig::AzBlob { container, auth } => {
                 let options = client_options(READ_TIMEOUT);
@@ -259,9 +290,8 @@ impl ObjectAdapter {
                         }
                     }
                 };
-                let store = Arc::new(builder.with_container_name(container).build()?);
                 put_headers = &[("x-ms-blob-type", "BlockBlob")];
-                (Arc::<MicrosoftAzure>::clone(&store), store)
+                store_and_signer(builder.with_container_name(container).build()?)
             }
             StorageConfig::Filesystem { .. } => {
                 return Err(Failure::msg("filesystem storage is not an object store"));

@@ -57,3 +57,49 @@ async fn a_stalled_error_body_times_out() {
     let body = stream::once(async { Ok(Bytes::from_static(b"data")) }).boxed();
     assert!(upload(&url, body).await.is_err());
 }
+
+#[tokio::test]
+async fn oss_signs_virtual_hosted_urls_with_only_the_host_header() {
+    for (public, host) in [
+        ("", "cache.s3.oss-cn-hangzhou-internal.aliyuncs.com"),
+        ("true", "cache.s3.oss-cn-hangzhou.aliyuncs.com"),
+    ] {
+        let config = crate::config::Config::from_vars(
+            [
+                ("API_BASE_URL", "http://localhost"),
+                ("STORAGE_DRIVER", "oss"),
+                ("STORAGE_OSS_BUCKET", "cache"),
+                ("STORAGE_OSS_REGION", "cn-hangzhou"),
+                ("STORAGE_OSS_PUBLIC_ENDPOINT", public),
+                ("OSS_ACCESS_KEY_ID", "access"),
+                ("OSS_ACCESS_KEY_SECRET", "secret"),
+                ("OSS_SECURITY_TOKEN", "temporary+/="),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        )
+        .unwrap();
+        let StorageConfig::Oss(oss) = config.storage else {
+            panic!("expected OSS")
+        };
+        let store = oss_store(&oss).unwrap();
+        for method in [Method::GET, Method::PUT] {
+            let url = store
+                .signed_url(
+                    method,
+                    &Path::from("gh-actions-cache/id/merged"),
+                    Duration::from_secs(600),
+                )
+                .await
+                .unwrap();
+            assert_eq!(url.scheme(), "https");
+            assert_eq!(url.host_str(), Some(host));
+            assert_eq!(url.path(), "/gh-actions-cache/id/merged");
+            let query: HashMap<_, _> = url.query_pairs().collect();
+            assert_eq!(query["X-Amz-Algorithm"], "AWS4-HMAC-SHA256");
+            assert!(query["X-Amz-Credential"].ends_with("/cn-hangzhou/s3/aws4_request"));
+            assert_eq!(query["X-Amz-Security-Token"], "temporary+/=");
+            assert_eq!(query["X-Amz-SignedHeaders"], "host");
+            assert_eq!(query["X-Amz-Expires"], "600");
+        }
+    }
+}

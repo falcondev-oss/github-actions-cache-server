@@ -81,6 +81,7 @@ impl Percent {
 
 #[derive(Debug, Clone)]
 pub(crate) enum StorageConfig {
+    Oss(OssConfig),
     S3 {
         bucket: String,
         socket_timeout: Duration,
@@ -101,6 +102,16 @@ pub(crate) enum StorageConfig {
         container: String,
         auth: AzBlobAuth,
     },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OssConfig {
+    pub(crate) bucket: String,
+    pub(crate) region: String,
+    pub(crate) public_endpoint: bool,
+    pub(crate) access_key_id: String,
+    pub(crate) access_key_secret: String,
+    pub(crate) security_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +147,7 @@ pub(crate) struct ServerConnection {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum StorageDriver {
+    Oss,
     S3,
     Filesystem,
     Gcs,
@@ -300,6 +312,18 @@ struct Vars {
     #[arg(long, env, default_value = ".data/storage/filesystem")]
     storage_filesystem_path: PathBuf,
     #[arg(long, env)]
+    storage_oss_bucket: Option<String>,
+    #[arg(long, env)]
+    storage_oss_region: Option<String>,
+    #[arg(long, env)]
+    storage_oss_public_endpoint: Option<String>,
+    #[arg(long, env)]
+    oss_access_key_id: Option<String>,
+    #[arg(long, env)]
+    oss_access_key_secret: Option<String>,
+    #[arg(long, env)]
+    oss_security_token: Option<String>,
+    #[arg(long, env)]
     storage_s3_bucket: Option<String>,
     /// [default: 10000]
     #[arg(long, env)]
@@ -396,12 +420,45 @@ fn server_connection(
     })
 }
 
+// Both values become part of the authority of a signed HTTPS request.
+fn oss_label(value: Option<String>, name: &str) -> Result<String, ConfigError> {
+    let label = required(value, name)?;
+    if !(3..=63).contains(&label.len())
+        || label.starts_with('-')
+        || label.ends_with('-')
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{name} must be a lowercase DNS label of 3 to 63 characters"
+        )));
+    }
+    Ok(label)
+}
+
 impl Vars {
     fn storage(&mut self) -> Result<StorageConfig, ConfigError> {
         Ok(match self.storage_driver {
             StorageDriver::Filesystem => StorageConfig::Filesystem {
                 path: std::mem::take(&mut self.storage_filesystem_path),
             },
+            StorageDriver::Oss => StorageConfig::Oss(OssConfig {
+                bucket: oss_label(self.storage_oss_bucket.take(), "STORAGE_OSS_BUCKET")?,
+                region: oss_label(self.storage_oss_region.take(), "STORAGE_OSS_REGION")?,
+                public_endpoint: parsed(
+                    self.storage_oss_public_endpoint.take(),
+                    "STORAGE_OSS_PUBLIC_ENDPOINT",
+                    str::parse,
+                )?
+                .unwrap_or(false),
+                access_key_id: required(self.oss_access_key_id.take(), "OSS_ACCESS_KEY_ID")?,
+                access_key_secret: required(
+                    self.oss_access_key_secret.take(),
+                    "OSS_ACCESS_KEY_SECRET",
+                )?,
+                security_token: self.oss_security_token.take(),
+            }),
             StorageDriver::S3 => StorageConfig::S3 {
                 bucket: required(self.storage_s3_bucket.take(), "STORAGE_S3_BUCKET")?,
                 socket_timeout: Duration::from_millis(

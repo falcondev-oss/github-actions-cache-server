@@ -13,6 +13,17 @@ spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
   {{- end }}
+  {{- if .Values.strategy }}
+  strategy:
+    {{- toYaml .Values.strategy | nindent 4 }}
+  {{- else if and (eq $pvcEnabled "true") (ne (include "github-actions-cache-server.multipleReplicas" .) "true") }}
+  {{- /* Stop the old pod first so a ReadWriteOnce volume can move nodes. Not Recreate: server-side apply cannot drop the defaulted rollingUpdate field on upgrade. */}}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  {{- end }}
   selector:
     matchLabels:
       {{- include "github-actions-cache-server.selectorLabels" . | nindent 6 }}

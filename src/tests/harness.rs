@@ -400,7 +400,7 @@ impl CacheClient {
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::default(),
             &claims,
-            &jsonwebtoken::EncodingKey::from_secret(b"mock-secret-key"),
+            &jsonwebtoken::EncodingKey::from_secret(b"mock-secret-key").unwrap(),
         )
         .unwrap();
         Self {

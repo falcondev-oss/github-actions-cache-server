@@ -264,7 +264,7 @@ fn token() -> Result<String> {
     Ok(jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &claims,
-        &jsonwebtoken::EncodingKey::from_secret(b"benchmark"),
+        &jsonwebtoken::EncodingKey::from_secret(b"benchmark")?,
     )?)
 }
 
@@ -412,7 +412,7 @@ async fn exercise(
         }
         Ok(())
     };
-    // The first download of an entry concatenates its parts and merges them in the background.
+    // Allow background work on older server images to settle before the second download.
     let ((), cold_download) = measure(server, download_all()).await?;
     tokio::time::sleep(Duration::from_secs(3)).await;
     let ((), warm_download) = measure(server, download_all()).await?;
@@ -514,7 +514,7 @@ fn print_report(reports: &[(String, Report)]) {
             Box::new(|r| mib(r.upload.peak_memory)),
         ),
         (
-            "First download (merge on read)",
+            "First download",
             Box::new(move |r| rate(large, r.cold_download)),
         ),
         (
@@ -526,7 +526,7 @@ fn print_report(reports: &[(String, Report)]) {
             Box::new(|r| mib(r.cold_download.peak_memory)),
         ),
         (
-            "Later download (merged)",
+            "Repeat download",
             Box::new(move |r| rate(large, r.warm_download)),
         ),
         (

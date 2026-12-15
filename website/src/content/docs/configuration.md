@@ -94,8 +94,8 @@ The actions runner needs to be able to reach the storage provider directly to us
 
 A signed URL is a storage credential, so the server refuses to start with both `ENABLE_DIRECT_DOWNLOADS=true` and [`SKIP_TOKEN_VALIDATION=true`](#skip_token_validation), unless [`UNSAFE_ALLOW_DIRECT_DOWNLOADS_WITHOUT_TOKEN_VALIDATION`](#unsafe_allow_direct_downloads_without_token_validation) is set. The filesystem storage driver has no direct downloads.
 
-:::caution[BuildKit on S3 or GCS]
-BuildKit's `type=gha` cache resumes a dropped download with an `x-ms-range` header. Azure Blob Storage honors it, but S3 and GCS ignore it and send the whole object, which BuildKit writes at the wrong offset. The build then fails on a corrupted layer. With BuildKit on S3 or GCS, leave direct downloads off. The server itself honors `x-ms-range`.
+:::caution[BuildKit on S3, OSS or GCS]
+BuildKit's `type=gha` cache resumes a dropped download with an `x-ms-range` header. Azure Blob Storage honors it, but S3, OSS and GCS ignore it and send the whole object, which BuildKit writes at the wrong offset. The build then fails on a corrupted layer. With BuildKit on S3, OSS or GCS, leave direct downloads off. The server itself honors `x-ms-range`.
 :::
 
 ### `DIRECT_DOWNLOAD_URL_TTL_SECONDS`
@@ -110,19 +110,19 @@ How long a signed direct-download URL stays valid. A shorter lifetime limits the
 
 - Default: `false`
 
-Cache data arrives in parts. By default the server merges them into one object on the first download, so with `ENABLE_DIRECT_DOWNLOADS` the first restore of every entry is still proxied through the server. With `EAGER_MERGE=true` the merge starts right after the upload completes, and the first restore can be a direct download.
+On S3, OSS, GCS and Azure Blob Storage, the server merges multipart entries on the first full download by default. With `EAGER_MERGE=true` the merge starts right after upload, so the first restore can use `ENABLE_DIRECT_DOWNLOADS` if the merge has finished.
 
-On S3, GCS and Azure Blob Storage the server streams the parts through itself into the merged object, so every upload is read back once. On the filesystem driver the merge is a kernel copy (`copy_file_range`). Eager and lazy merges share the [`MAX_CONCURRENT_MERGES`](#max_concurrent_merges) limit.
+The filesystem driver always streams the original parts for new entries and ignores both merge settings.
 
 :::caution
-Every entry occupies twice its size until the parts cleanup job removes the parts, including entries that are never restored.
+Eager merging reads every multipart upload back once and doubles its storage until the parts cleanup job runs, even if the entry is never restored.
 :::
 
 ### `MAX_CONCURRENT_MERGES`
 
 - Default: `16`
 
-How many merges one process runs at once, eager or lazy. Past that limit, restores stream the parts and a later download does the merge.
+How many object storage merges one process runs at once, eager or lazy. Past that limit, restores stream the parts and a later download does the merge.
 
 ### `DOWNLOAD_IDLE_TIMEOUT_MS`
 

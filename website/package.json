@@ -10,20 +10,21 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "pnpm build && wrangler dev",
-    "check": "astro check && tsc -p worker",
+    "check": "astro check && tsrs -p worker",
     "deploy": "pnpm build && wrangler deploy"
   },
   "dependencies": {
-    "@astrojs/starlight": "^0.42.8",
-    "@fontsource-variable/geist": "^5.3.0",
-    "@fontsource-variable/geist-mono": "^5.3.0",
-    "astro": "^7.4.5",
-    "sharp": "^0.35.5"
+    "@astrojs/starlight": "^0.43.2",
+    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/geist-mono": "^5.3.1",
+    "astro": "^7.4.14",
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.12",
-    "@cloudflare/workers-types": "^5.20261104.1",
+    "@cloudflare/workers-types": "^5.20261208.1",
+    "tsrs": "7.1.0-rc.3",
     "typescript": "^6.0.3",
-    "wrangler": "^4.157.0"
+    "wrangler": "^4.172.1"
   }
 }
