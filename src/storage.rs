@@ -348,10 +348,15 @@ impl Storage {
         let deleted = uploads::Entity::delete_by_id(upload.id)
             .exec(&self.db.pool)
             .await;
-        if let Err(error) = deleted {
-            return Failure::msg(format!(
-                "{reason} (and deleting the upload failed: {error})"
-            ));
+        match deleted {
+            // Already finalized or cleaned up: the folder is no longer this upload's to delete.
+            Ok(deleted) if deleted.rows_affected == 0 => return Failure::msg(reason),
+            Ok(_) => {}
+            Err(error) => {
+                return Failure::msg(format!(
+                    "{reason} (and deleting the upload failed: {error})"
+                ));
+            }
         }
         match self.adapter.delete_folder(&upload.folder_name).await {
             Ok(_) => Failure::msg(reason),
@@ -662,7 +667,8 @@ impl Storage {
 
     /// Turns the upload reserved for `identity` into a cache entry. Its stored Parts must be
     /// gapless and add up to `size_bytes`, the size the client declares: a Part that is missing
-    /// or still being written is not in storage yet. `None` when there is no such upload.
+    /// or still being written is not in storage yet. `None` when there is no such upload, or
+    /// another finalization won.
     pub(crate) async fn complete_upload(
         &self,
         identity: &EntryIdentity,
@@ -716,7 +722,9 @@ impl Storage {
             size_bytes: Some(size_bytes),
         };
 
-        self.promote_upload(identity, &upload, &location).await?;
+        if !self.promote_upload(identity, &upload, &location).await? {
+            return Ok(None);
+        }
 
         if let Err(error) = self.enforce_storage_budget().await {
             tracing::warn!(%error, "Capacity-based Eviction failed after upload completion");
@@ -738,14 +746,21 @@ impl Storage {
         Ok(Some(upload))
     }
 
-    /// Turns a completed upload into a storage location and points the cache entry at it.
+    /// Turns a completed upload into a storage location and points the cache entry at it. False
+    /// when the upload is already gone.
     async fn promote_upload(
         &self,
         identity: &EntryIdentity,
         upload: &Upload,
         location: &StorageLocation,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let tx = self.db.pool.begin().await?;
+        // Whoever deletes the upload owns its folder, so concurrent finalizations can't create
+        // several locations sharing it. Deleted first: the row lock makes the others wait.
+        let claimed = uploads::Entity::delete_by_id(upload.id).exec(&tx).await?;
+        if claimed.rows_affected == 0 {
+            return Ok(false);
+        }
         storage_locations::Entity::insert(location.clone().into_active_model())
             .exec_without_returning(&tx)
             .await?;
@@ -780,9 +795,8 @@ impl Storage {
             .exec_without_returning(&tx)
             .await?;
         }
-        uploads::Entity::delete_by_id(upload.id).exec(&tx).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Capacity-based Eviction: once usage exceeds the Storage Budget, deletes entries by Cache

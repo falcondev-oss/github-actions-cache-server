@@ -135,3 +135,43 @@ async fn skips_merges_beyond_the_cap() {
         "a freed slot takes the next merge"
     );
 }
+
+/// A finalization that lost the race must not delete the folder the winner's entry now uses.
+#[tokio::test]
+async fn abandoning_a_finalized_upload_keeps_its_data() {
+    let server = crate::tests::harness::TestServer::start().await;
+    let storage = server.storage();
+    let identity = crate::tests::harness::identity("abandoned-late");
+    let CreatedUpload::Created { upload, .. } = storage.create_upload(&identity).await.unwrap()
+    else {
+        panic!("fresh key");
+    };
+    storage
+        .upload_part(
+            &upload,
+            0,
+            crate::tests::harness::byte_stream("ok"),
+            Some(2),
+        )
+        .await
+        .unwrap();
+    let finalized = storage
+        .complete_upload(&identity, 2)
+        .await
+        .unwrap()
+        .unwrap();
+
+    storage
+        .abandon_upload(&finalized, "lost the race".to_owned())
+        .await;
+    assert_eq!(
+        storage
+            .adapter
+            .list_folder(&parts_folder(&finalized.folder_name))
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the part is still stored"
+    );
+}

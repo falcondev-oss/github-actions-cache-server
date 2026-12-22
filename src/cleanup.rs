@@ -251,7 +251,11 @@ impl Cleanup {
                 .all(&db.pool)
                 .await?;
             for (id, folder_name) in &stalled {
-                uploads::Entity::delete_by_id(*id).exec(&db.pool).await?;
+                let claimed = uploads::Entity::delete_by_id(*id).exec(&db.pool).await?;
+                // Finalized since it was listed: its folder now belongs to a Storage Location.
+                if claimed.rows_affected == 0 {
+                    continue;
+                }
                 summary.deleted_uploads = summary.deleted_uploads.saturating_add(1);
                 match self.storage.adapter.delete_folder(folder_name).await {
                     Ok(deleted) => summary.reclaimed(deleted.objects, deleted.bytes),

@@ -11,7 +11,7 @@ use super::harness::{
     SCOPE, TestServer, byte_stream, entry, identity, insert_entry, insert_location, put, query,
     read_all, save_parts, unmerged_location,
 };
-use crate::db::{CacheEntry, uploads};
+use crate::db::{CacheEntry, storage_locations, uploads};
 use crate::storage::{AuthorizedUpload, CreatedUpload, MatchType, Storage};
 
 async fn save(storage: &Storage, key: &str) {
@@ -425,6 +425,28 @@ async fn an_upload_with_a_part_in_flight_is_rejected() {
         "{failure}"
     );
     assert!(!recorded, "the late part belongs to no upload any more");
+}
+
+#[tokio::test]
+async fn concurrent_finalizations_create_exactly_one_storage_location() {
+    let server = TestServer::start().await;
+    let storage = server.storage();
+    let upload = reserve(storage, "finalized-twice").await;
+    storage
+        .upload_part(&upload, 0, byte_stream("ok"), Some(2))
+        .await
+        .unwrap();
+    let identity = identity("finalized-twice");
+    let results = join_all((0..4).map(|_| storage.complete_upload(&identity, 2))).await;
+    let won = results
+        .iter()
+        .filter(|result| matches!(result, Ok(Some(_))))
+        .count();
+    let locations = storage_locations::Entity::find()
+        .all(&server.db().pool)
+        .await
+        .unwrap();
+    assert_eq!((won, locations.len()), (1, 1), "{results:?}");
 }
 
 #[tokio::test]
