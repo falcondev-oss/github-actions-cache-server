@@ -86,11 +86,15 @@ impl crate::twirp::CacheService for AppState {
         req: Request<FinalizeCacheEntryUploadRequest>,
     ) -> twirp::Result<twirp::Response<FinalizeCacheEntryUploadResponse>> {
         let scope = self.verifier.cache_scope(req.headers()).await?;
-        let FinalizeCacheEntryUploadRequest { key, version, .. } = req.into_body();
+        let FinalizeCacheEntryUploadRequest {
+            key,
+            size_bytes,
+            version,
+        } = req.into_body();
         let identity = save_identity(&scope, key, version)?;
         let upload = self
             .storage
-            .complete_upload(&identity)
+            .complete_upload(&identity, size_bytes)
             .await?
             .ok_or_else(|| twirp::not_found("Upload not found"))?;
         self.metrics.record_upload();

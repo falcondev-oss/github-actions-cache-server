@@ -1,15 +1,17 @@
 //! Upload reservations, block upload authorization, and exact key matching.
 
+use axum::body::Bytes;
 use base64::Engine as _;
 use futures_util::future::join_all;
+use futures_util::{StreamExt as _, stream};
 use sea_orm::ActiveValue::Set;
 use sea_orm::EntityTrait as _;
 
 use super::harness::{
     SCOPE, TestServer, byte_stream, entry, identity, insert_entry, insert_location, put, query,
-    read_all, save_parts, unmerged_location,
+    read_all, reserve, save_parts, unmerged_location,
 };
-use crate::db::{CacheEntry, uploads};
+use crate::db::{CacheEntry, storage_locations, uploads};
 use crate::storage::{CreatedUpload, MatchType, Storage};
 
 async fn save(storage: &Storage, key: &str) {
@@ -56,11 +58,7 @@ async fn an_upload_never_writes_into_a_live_folder_named_after_its_id() {
     let server = TestServer::start().await;
     let storage = server.storage();
     let key = uuid::Uuid::new_v4().to_string();
-    let CreatedUpload::Created { upload, .. } =
-        storage.create_upload(&identity(&key)).await.unwrap()
-    else {
-        panic!("fresh key");
-    };
+    let upload = reserve(storage, &key).await;
     let live = unmerged_location(&upload.id.to_string());
     put(
         server.adapter(),
@@ -76,7 +74,7 @@ async fn an_upload_never_writes_into_a_live_folder_named_after_its_id() {
         .await
         .unwrap();
     storage
-        .complete_upload(&identity(&key))
+        .complete_upload(&identity(&key), 10)
         .await
         .unwrap()
         .unwrap();
@@ -90,11 +88,7 @@ async fn completing_an_upload_leaves_a_reservation_differing_in_case_alone() {
     let server = TestServer::start().await;
     let storage = server.storage();
     let key = format!("Key-{}", uuid::Uuid::new_v4());
-    let CreatedUpload::Created { upload: upper, .. } =
-        storage.create_upload(&identity(&key)).await.unwrap()
-    else {
-        panic!("fresh key");
-    };
+    let upper = reserve(storage, &key).await;
     save(storage, &key.to_lowercase()).await;
 
     assert!(
@@ -297,27 +291,139 @@ async fn upload_requests_without_the_upload_capability_are_forbidden() {
 async fn a_part_whose_upload_is_deleted_mid_stream_is_not_recorded() {
     let server = TestServer::start().await;
     let storage = server.storage();
-    let CreatedUpload::Created { upload, .. } = storage
-        .create_upload(&identity("deleted-mid-part"))
-        .await
-        .unwrap()
-    else {
-        panic!("fresh key");
-    };
+    let upload = reserve(storage, "deleted-mid-part").await;
     let (db, id) = (storage.db.clone(), upload.id);
     // Deletes the upload, the way `cleanup:uploads` would, while the part is streaming.
-    let body = futures_util::stream::once(async move {
+    let body = stream::once(async move {
         uploads::Entity::delete_by_id(id)
             .exec(&db.pool)
             .await
             .unwrap();
-        Ok(axum::body::Bytes::from_static(b"payload"))
+        Ok(Bytes::from_static(b"payload"))
     });
     let recorded = storage
-        .upload_part(&upload, 0, futures_util::StreamExt::boxed(body), None)
+        .upload_part(&upload, 0, body.boxed(), None)
         .await
         .unwrap();
     assert!(!recorded, "the part belongs to no upload any more");
+}
+
+/// Regression for #337.
+#[tokio::test]
+async fn an_upload_completes_after_a_part_was_retried() {
+    let server = TestServer::start().await;
+    let storage = server.storage();
+    let upload = reserve(storage, "retried").await;
+    let interrupted = stream::iter([
+        Ok(Bytes::from_static(b"o")),
+        Err(std::io::Error::other("connection reset")),
+    ]);
+    assert!(
+        storage
+            .upload_part(&upload, 0, interrupted.boxed(), None)
+            .await
+            .is_err(),
+        "the first attempt is interrupted"
+    );
+    // The second success is a client retrying a request whose response it lost.
+    for attempt in ["retry", "duplicate"] {
+        assert!(
+            storage
+                .upload_part(&upload, 0, byte_stream("ok"), Some(2))
+                .await
+                .unwrap(),
+            "{attempt}"
+        );
+    }
+
+    storage
+        .complete_upload(&identity("retried"), 2)
+        .await
+        .unwrap()
+        .unwrap();
+    let entry = matched(storage, &["retried"]).await.unwrap();
+    let download = storage
+        .download(&entry.location_id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_all(download.stream).await.unwrap(), b"ok");
+}
+
+#[tokio::test]
+async fn an_upload_with_missing_parts_is_rejected() {
+    let server = TestServer::start().await;
+    let storage = server.storage();
+    for (key, parts, error) in [
+        ("gap", [0, 2], "part 1 is missing"),
+        ("no-last", [0, 1], "expected 6 bytes but found 4"),
+    ] {
+        let upload = reserve(storage, key).await;
+        for index in parts {
+            storage
+                .upload_part(&upload, index, byte_stream("ok"), Some(2))
+                .await
+                .unwrap();
+        }
+        let failure = storage
+            .complete_upload(&identity(key), 6)
+            .await
+            .unwrap_err();
+        assert!(failure.to_string().contains(error), "{key}: {failure}");
+        assert!(matched(storage, &[key]).await.is_none(), "{key}: no entry");
+    }
+}
+
+#[tokio::test]
+async fn an_upload_with_a_part_in_flight_is_rejected() {
+    let server = TestServer::start().await;
+    let storage = server.storage();
+    let upload = reserve(storage, "in-flight").await;
+    storage
+        .upload_part(&upload, 0, byte_stream("ok"), Some(2))
+        .await
+        .unwrap();
+    // Finalizes from within the body of part 1, so that part is certainly still streaming.
+    let finalizing = server.storage_with(&[]).await;
+    let (sender, finalized) = tokio::sync::oneshot::channel();
+    let body = stream::once(async move {
+        let result = finalizing.complete_upload(&identity("in-flight"), 4).await;
+        sender.send(result).unwrap();
+        Ok(Bytes::from_static(b"ok"))
+    });
+    let recorded = storage
+        .upload_part(&upload, 1, body.boxed(), None)
+        .await
+        .unwrap();
+
+    let failure = finalized.await.unwrap().unwrap_err();
+    assert!(
+        failure.to_string().contains("expected 4 bytes but found 2"),
+        "{failure}"
+    );
+    assert!(!recorded, "the late part belongs to no upload any more");
+}
+
+#[tokio::test]
+async fn concurrent_finalizations_create_exactly_one_storage_location() {
+    let server = TestServer::start().await;
+    let storage = server.storage();
+    let upload = reserve(storage, "finalized-twice").await;
+    storage
+        .upload_part(&upload, 0, byte_stream("ok"), Some(2))
+        .await
+        .unwrap();
+    let identity = identity("finalized-twice");
+    let results = join_all((0..4).map(|_| storage.complete_upload(&identity, 2))).await;
+    let won = results
+        .iter()
+        .filter(|result| matches!(result, Ok(Some(_))))
+        .count();
+    let locations = storage_locations::Entity::find()
+        .all(&server.db().pool)
+        .await
+        .unwrap();
+    assert_eq!((won, locations.len()), (1, 1), "{results:?}");
 }
 
 #[tokio::test]

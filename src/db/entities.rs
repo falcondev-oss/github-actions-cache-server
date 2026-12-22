@@ -84,8 +84,6 @@ pub(crate) mod uploads {
         pub(crate) repo_id: String,
         pub(crate) created_at: i64,
         pub(crate) last_part_uploaded_at: Option<i64>,
-        pub(crate) started_part_upload_count: i32,
-        pub(crate) finished_part_upload_count: i32,
         pub(crate) folder_name: String,
         /// Nullable so replicas still on the previous version can insert during a rollout.
         pub(crate) reservation_hash: Option<String>,
