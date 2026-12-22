@@ -17,7 +17,10 @@ use tokio::net::TcpListener;
 use crate::config::Config;
 use crate::db::{CacheEntry, Db, StorageLocation, cache_entries, storage_locations};
 use crate::routes::{AppState, router};
-use crate::storage::{Adapter, ByteStream, CacheQuery, EntryIdentity, Storage, UploadKind};
+use crate::storage::{
+    Adapter, AuthorizedUpload, ByteStream, CacheQuery, CreatedUpload, EntryIdentity, Storage,
+    UploadKind,
+};
 
 pub(crate) const SCOPE: &str = "refs/heads/main";
 pub(crate) const REPO_ID: &str = "123";
@@ -343,13 +346,19 @@ pub(crate) fn identity(key: &str) -> EntryIdentity {
     }
 }
 
-/// Saves `parts` as one upload through the storage API and returns its storage location.
-pub(crate) async fn save_parts(storage: &Storage, key: &str, parts: &[Vec<u8>]) -> StorageLocation {
-    let crate::storage::CreatedUpload::Created { upload, .. } =
+/// Reserves an upload for a fresh `key`.
+pub(crate) async fn reserve(storage: &Storage, key: &str) -> AuthorizedUpload {
+    let CreatedUpload::Created { upload, .. } =
         storage.create_upload(&identity(key)).await.unwrap()
     else {
-        panic!("upload for {key} already exists");
+        panic!("fresh key");
     };
+    upload
+}
+
+/// Saves `parts` as one upload through the storage API and returns its storage location.
+pub(crate) async fn save_parts(storage: &Storage, key: &str, parts: &[Vec<u8>]) -> StorageLocation {
+    let upload = reserve(storage, key).await;
     for (index, part) in parts.iter().enumerate() {
         let index = u32::try_from(index).unwrap();
         storage

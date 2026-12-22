@@ -9,10 +9,10 @@ use sea_orm::EntityTrait as _;
 
 use super::harness::{
     SCOPE, TestServer, byte_stream, entry, identity, insert_entry, insert_location, put, query,
-    read_all, save_parts, unmerged_location,
+    read_all, reserve, save_parts, unmerged_location,
 };
 use crate::db::{CacheEntry, storage_locations, uploads};
-use crate::storage::{AuthorizedUpload, CreatedUpload, MatchType, Storage};
+use crate::storage::{CreatedUpload, MatchType, Storage};
 
 async fn save(storage: &Storage, key: &str) {
     save_parts(storage, key, &[key.as_bytes().to_vec()]).await;
@@ -58,11 +58,7 @@ async fn an_upload_never_writes_into_a_live_folder_named_after_its_id() {
     let server = TestServer::start().await;
     let storage = server.storage();
     let key = uuid::Uuid::new_v4().to_string();
-    let CreatedUpload::Created { upload, .. } =
-        storage.create_upload(&identity(&key)).await.unwrap()
-    else {
-        panic!("fresh key");
-    };
+    let upload = reserve(storage, &key).await;
     let live = unmerged_location(&upload.id.to_string());
     put(
         server.adapter(),
@@ -92,11 +88,7 @@ async fn completing_an_upload_leaves_a_reservation_differing_in_case_alone() {
     let server = TestServer::start().await;
     let storage = server.storage();
     let key = format!("Key-{}", uuid::Uuid::new_v4());
-    let CreatedUpload::Created { upload: upper, .. } =
-        storage.create_upload(&identity(&key)).await.unwrap()
-    else {
-        panic!("fresh key");
-    };
+    let upper = reserve(storage, &key).await;
     save(storage, &key.to_lowercase()).await;
 
     assert!(
@@ -299,13 +291,7 @@ async fn upload_requests_without_the_upload_capability_are_forbidden() {
 async fn a_part_whose_upload_is_deleted_mid_stream_is_not_recorded() {
     let server = TestServer::start().await;
     let storage = server.storage();
-    let CreatedUpload::Created { upload, .. } = storage
-        .create_upload(&identity("deleted-mid-part"))
-        .await
-        .unwrap()
-    else {
-        panic!("fresh key");
-    };
+    let upload = reserve(storage, "deleted-mid-part").await;
     let (db, id) = (storage.db.clone(), upload.id);
     // Deletes the upload, the way `cleanup:uploads` would, while the part is streaming.
     let body = stream::once(async move {
@@ -320,15 +306,6 @@ async fn a_part_whose_upload_is_deleted_mid_stream_is_not_recorded() {
         .await
         .unwrap();
     assert!(!recorded, "the part belongs to no upload any more");
-}
-
-async fn reserve(storage: &Storage, key: &str) -> AuthorizedUpload {
-    let CreatedUpload::Created { upload, .. } =
-        storage.create_upload(&identity(key)).await.unwrap()
-    else {
-        panic!("fresh key");
-    };
-    upload
 }
 
 /// Regression for #337.

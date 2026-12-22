@@ -6,12 +6,12 @@ use sea_orm::EntityTrait as _;
 
 use super::harness::{
     TestServer, entry, eventually, find_location, identity, insert_entry, insert_location,
-    merged_location, put, read_all, save_parts, storage_driver, unmerged_location,
+    merged_location, put, read_all, reserve, save_parts, storage_driver, unmerged_location,
 };
 use crate::cleanup::{CleanupSummary, Task, reconcile_orphaned_storage};
 use crate::db::{StorageLocation, now_ms, uploads};
 use crate::error::{Failure, Result};
-use crate::storage::{AuthorizedUpload, CreatedUpload, RangeRequest};
+use crate::storage::RangeRequest;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -116,14 +116,7 @@ async fn finalization_succeeds_when_eviction_fails() {
         ("CACHE_MAX_SIZE_BYTES", "1"),
     ])
     .await;
-    let CreatedUpload::Created { upload, .. } = server
-        .storage()
-        .create_upload(&identity("evict"))
-        .await
-        .unwrap()
-    else {
-        panic!("fresh key");
-    };
+    let upload = reserve(server.storage(), "evict").await;
     server
         .storage()
         .upload_part(
@@ -330,17 +323,7 @@ async fn upload_folder(server: &TestServer, id: i64) -> String {
 #[tokio::test]
 async fn failed_finalization_removes_the_upload_folder() {
     let server = TestServer::start().await;
-    let CreatedUpload::Created {
-        upload: AuthorizedUpload { id, .. },
-        ..
-    } = server
-        .storage()
-        .create_upload(&identity("partial"))
-        .await
-        .unwrap()
-    else {
-        panic!("fresh key");
-    };
+    let id = reserve(server.storage(), "partial").await.id;
     let folder = upload_folder(&server, id).await;
     put(server.adapter(), &format!("{folder}/untracked"), b"partial").await;
 
@@ -367,17 +350,7 @@ async fn failed_finalization_removes_the_upload_folder() {
 #[tokio::test]
 async fn orphan_reconciliation_deletes_only_unauthorized_expired_folders() {
     let server = TestServer::start().await;
-    let CreatedUpload::Created {
-        upload: AuthorizedUpload { id, .. },
-        ..
-    } = server
-        .storage()
-        .create_upload(&identity("authorized"))
-        .await
-        .unwrap()
-    else {
-        panic!("fresh key");
-    };
+    let id = reserve(server.storage(), "authorized").await.id;
     let folder = upload_folder(&server, id).await;
     put(
         server.adapter(),

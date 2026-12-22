@@ -142,10 +142,7 @@ async fn abandoning_a_finalized_upload_keeps_its_data() {
     let server = crate::tests::harness::TestServer::start().await;
     let storage = server.storage();
     let identity = crate::tests::harness::identity("abandoned-late");
-    let CreatedUpload::Created { upload, .. } = storage.create_upload(&identity).await.unwrap()
-    else {
-        panic!("fresh key");
-    };
+    let upload = crate::tests::harness::reserve(storage, "abandoned-late").await;
     storage
         .upload_part(
             &upload,
