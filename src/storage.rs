@@ -17,7 +17,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt as _, StreamExt as _, TryStreamExt as _, future, stream};
 use sea_orm::ActiveValue::Set;
-use sea_orm::sea_query::{CaseStatement, Expr, ExprTrait as _, Func};
+use sea_orm::sea_query::{CaseStatement, Expr, Func};
 use sea_orm::{
     ColumnTrait as _, Condition, ConnectionTrait, EntityTrait as _, IntoActiveModel as _,
     QueryFilter as _, QueryOrder as _, QuerySelect as _, QueryTrait as _, TransactionTrait as _,
@@ -611,14 +611,6 @@ impl Storage {
         stream: ByteStream,
         length: Option<u64>,
     ) -> Result<bool> {
-        uploads::Entity::update_many()
-            .col_expr(
-                uploads::Column::StartedPartUploadCount,
-                uploads::Column::StartedPartUploadCount.into_expr().add(1),
-            )
-            .filter(uploads::COLUMN.id.eq(upload.id))
-            .exec(&self.db.pool)
-            .await?;
         self.adapter
             .upload_stream(
                 &part_object(&upload.folder_name, part_index),
@@ -631,10 +623,6 @@ impl Storage {
                 last_part_uploaded_at: Set(Some(now_ms())),
                 ..Default::default()
             })
-            .col_expr(
-                uploads::Column::FinishedPartUploadCount,
-                uploads::Column::FinishedPartUploadCount.into_expr().add(1),
-            )
             .filter(uploads::COLUMN.id.eq(upload.id))
             .exec(&self.db.pool)
             .await?;
@@ -672,7 +660,14 @@ impl Storage {
         }
     }
 
-    pub(crate) async fn complete_upload(&self, identity: &EntryIdentity) -> Result<Option<Upload>> {
+    /// Turns the upload reserved for `identity` into a cache entry. Its stored Parts must be
+    /// gapless and add up to `size_bytes`, the size the client declares: a Part that is missing
+    /// or still being written is not in storage yet. `None` when there is no such upload.
+    pub(crate) async fn complete_upload(
+        &self,
+        identity: &EntryIdentity,
+        size_bytes: i64,
+    ) -> Result<Option<Upload>> {
         let upload = uploads::Entity::find()
             .filter(
                 uploads::COLUMN
@@ -684,34 +679,32 @@ impl Storage {
         let Some(upload) = upload else {
             return Ok(None);
         };
-        if upload.finished_part_upload_count == 0 {
-            return Err(self
-                .abandon_upload(&upload, "No parts have been uploaded".to_owned())
-                .await);
-        }
-        if upload.started_part_upload_count != upload.finished_part_upload_count {
-            let reason = format!(
-                "Not all parts have been uploaded (only {} of {} parts uploaded)",
-                upload.finished_part_upload_count, upload.started_part_upload_count
-            );
-            return Err(self.abandon_upload(&upload, reason).await);
-        }
         let part_sizes = self
             .adapter
             .list_folder(&parts_folder(&upload.folder_name))
             .await?;
+        if part_sizes.is_empty() {
+            return Err(self
+                .abandon_upload(&upload, "No parts have been uploaded".to_owned())
+                .await);
+        }
         let part_count = i32::try_from(part_sizes.len()).unwrap_or(i32::MAX);
-        if part_count != upload.finished_part_upload_count {
+        if let Some(missing) =
+            (0..part_count).find(|index| !part_sizes.contains_key(&index.to_string()))
+        {
+            let reason = format!("Not all parts have been uploaded (part {missing} is missing)");
+            return Err(self.abandon_upload(&upload, reason).await);
+        }
+        let stored_bytes = part_sizes
+            .values()
+            .fold(0_u64, |total, bytes| total.saturating_add(*bytes));
+        if u64::try_from(size_bytes) != Ok(stored_bytes) {
             let reason = format!(
-                "Uploaded part count does not match actual part count in storage (expected {} but \
-                 found {part_count})",
-                upload.finished_part_upload_count
+                "Uploaded size does not match the declared size (expected {size_bytes} bytes but \
+                 found {stored_bytes})"
             );
             return Err(self.abandon_upload(&upload, reason).await);
         }
-        let size_bytes = part_sizes
-            .values()
-            .fold(0_u64, |total, bytes| total.saturating_add(*bytes));
         let location = StorageLocation {
             id: uuid::Uuid::new_v4().to_string(),
             folder_name: upload.folder_name.clone(),
@@ -720,7 +713,7 @@ impl Storage {
             merged_at: None,
             parts_deleted_at: None,
             last_downloaded_at: None,
-            size_bytes: Some(i64::try_from(size_bytes).unwrap_or(i64::MAX)),
+            size_bytes: Some(size_bytes),
         };
 
         self.promote_upload(identity, &upload, &location).await?;

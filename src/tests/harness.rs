@@ -362,8 +362,9 @@ pub(crate) async fn save_parts(storage: &Storage, key: &str, parts: &[Vec<u8>]) 
             .await
             .unwrap();
     }
+    let size_bytes = parts.iter().map(Vec::len).sum::<usize>();
     storage
-        .complete_upload(&identity(key))
+        .complete_upload(&identity(key), i64::try_from(size_bytes).unwrap())
         .await
         .unwrap()
         .unwrap();

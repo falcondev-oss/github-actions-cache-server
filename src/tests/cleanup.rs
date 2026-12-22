@@ -140,7 +140,10 @@ async fn finalization_succeeds_when_eviction_fails() {
         |mode| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
     set_mode(0o555);
     let writable = std::fs::write(root.join("probe"), b"").is_ok();
-    let completed = server.storage().complete_upload(&identity("evict")).await;
+    let completed = server
+        .storage()
+        .complete_upload(&identity("evict"), 7)
+        .await;
     set_mode(0o755);
     if writable {
         return; // running as root: permissions cannot make the deletion fail
@@ -343,7 +346,7 @@ async fn failed_finalization_removes_the_upload_folder() {
 
     let error = server
         .storage()
-        .complete_upload(&identity("partial"))
+        .complete_upload(&identity("partial"), 7)
         .await
         .unwrap_err();
     assert!(
