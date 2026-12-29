@@ -17,7 +17,7 @@ The runner only talks to `ACTIONS_RESULTS_URL`, and so to the cache server, when
 
 ## 2. Point token validation at your instance
 
-GHES issues runner tokens from your own host. Set [`ACTIONS_TOKEN_ISSUER`](/configuration#actions_token_issuer) to your instance's issuer, the exact `iss` claim of a runner's OIDC token (decode one to confirm the value). The signing keys are then discovered from that issuer. If your instance serves neither a discovery document nor `{issuer}/.well-known/jwks`, point [`ACTIONS_TOKEN_JWKS_URL`](/configuration#actions_token_jwks_url) at the right endpoint. Without a matching issuer, every request is rejected with `401 Invalid token`.
+GHES issues runner tokens from your own host. Set [`ACTIONS_TOKEN_ISSUER`](/configuration#actions_token_issuer) to your instance's issuer, the exact `iss` claim of a runner's OIDC token (decode one to confirm the value). The signing keys are then discovered from that issuer. If your instance serves neither a discovery document nor `{issuer}/.well-known/jwks`, point [`ACTIONS_TOKEN_JWKS_URL`](/configuration#actions_token_jwks_url) at the right endpoint. Without a matching issuer, every request is rejected with `401 Invalid token`. If the server cannot fetch signing keys from the configured issuer, for example the github.com default from an isolated network, requests fail with `503` instead, and each cache call retries for at least half a minute before the step skips the cache.
 
 ## 3. Forward passthrough requests to your instance
 

@@ -1,6 +1,5 @@
 //! Authorization from the GitHub Actions runtime token.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
@@ -58,10 +57,16 @@ impl CacheScope {
     }
 }
 
-/// Why a request was not authorized; always answered with 401.
+/// Why a request was not authorized.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct Unauthorized(pub(crate) &'static str);
+pub(crate) enum AuthError {
+    /// The token was rejected; answered with 401, which clients don't retry.
+    #[error("{0}")]
+    Unauthorized(&'static str),
+    /// The token could not be checked; answered with 503, which clients retry.
+    #[error("Token signing keys are unavailable")]
+    KeysUnavailable,
+}
 
 #[derive(Debug, Deserialize)]
 struct Claims {
@@ -75,50 +80,85 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const JWKS_MAX_AGE: Duration = Duration::from_mins(10);
 const JWKS_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// How long a failed JWKS fetch or OIDC discovery answers for the requests after it. Shorter than
+/// the 3 s `@actions/cache` waits before its first retry, so every retry gets a new attempt.
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(2);
+
+fn failed_recently(failed_at: Option<Instant>) -> bool {
+    failed_at.is_some_and(|failed_at| failed_at.elapsed() < FAILURE_COOLDOWN)
+}
+
 /// A remote JWK set, cached and refetched when a token names an unknown key.
 #[derive(Debug)]
 struct RemoteJwks {
     url: String,
     cached: Mutex<Option<(JwkSet, Instant)>>,
+    /// When the last fetch failed. Locked during a fetch, so concurrent requests share it and its
+    /// outcome; requests whose key is cached never wait for it.
+    failed_at: Mutex<Option<Instant>>,
 }
 
 impl RemoteJwks {
-    fn new(url: String) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(url: String) -> Self {
+        Self {
             url,
             cached: Mutex::new(None),
-        })
+            failed_at: Mutex::new(None),
+        }
     }
 
     /// The keys that may have signed a token with `header`.
     async fn keys(&self, http: &reqwest::Client, header: &Header) -> Result<Vec<Jwk>> {
-        let select = |set: &JwkSet| {
-            set.keys
-                .iter()
-                .filter(|jwk| selects(jwk, header))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        if let Some((set, fetched_at)) = self.cached.lock().await.as_ref() {
-            let keys = select(set);
-            // An unknown key refetches the set, but at most once per cooldown.
-            if (!keys.is_empty() && fetched_at.elapsed() < JWKS_MAX_AGE)
-                || fetched_at.elapsed() < JWKS_COOLDOWN
-            {
-                return Ok(keys);
-            }
+        if let Some(keys) = self.cached_keys(header).await {
+            return Ok(keys);
         }
-        let set: JwkSet = http
-            .get(&self.url)
+        let mut failed_at = self.failed_at.lock().await;
+        // Another request may have fetched the set while this one waited.
+        if let Some(keys) = self.cached_keys(header).await {
+            return Ok(keys);
+        }
+        if failed_recently(*failed_at) {
+            return Err(Failure::KeysUnavailable);
+        }
+        let set = self.fetch(http).await.map_err(|error| {
+            *failed_at = Some(Instant::now());
+            // `Debug` also prints the cause, such as a timeout or a DNS failure.
+            tracing::warn!(?error, url = self.url, "fetching the JWKS failed");
+            Failure::KeysUnavailable
+        })?;
+        let keys = select(&set, header);
+        *self.cached.lock().await = Some((set, Instant::now()));
+        drop(failed_at);
+        Ok(keys)
+    }
+
+    /// `None` when the set has to be fetched. An unknown key refetches it, but at most once per
+    /// cooldown.
+    async fn cached_keys(&self, header: &Header) -> Option<Vec<Jwk>> {
+        let cached = self.cached.lock().await;
+        let (set, fetched_at) = cached.as_ref()?;
+        let keys = select(set, header);
+        let age = fetched_at.elapsed();
+        drop(cached);
+        ((!keys.is_empty() && age < JWKS_MAX_AGE) || age < JWKS_COOLDOWN).then_some(keys)
+    }
+
+    async fn fetch(&self, http: &reqwest::Client) -> reqwest::Result<JwkSet> {
+        http.get(&self.url)
             .send()
             .await?
             .error_for_status()?
             .json()
-            .await?;
-        let keys = select(&set);
-        *self.cached.lock().await = Some((set, Instant::now()));
-        Ok(keys)
+            .await
     }
+}
+
+fn select(set: &JwkSet, header: &Header) -> Vec<Jwk> {
+    set.keys
+        .iter()
+        .filter(|jwk| selects(jwk, header))
+        .cloned()
+        .collect()
 }
 
 /// Whether `jwk` may verify a token with `header`, selected like the original server's `jose`: by
@@ -163,9 +203,10 @@ pub(crate) struct TokenVerifier {
     audience: Option<Vec<String>>,
     skip_validation: bool,
     http: reqwest::Client,
-    override_jwks: Option<Arc<RemoteJwks>>,
-    discovered_jwks: OnceCell<Arc<RemoteJwks>>,
-    fallback_jwks: Arc<RemoteJwks>,
+    override_jwks: Option<RemoteJwks>,
+    discovered_jwks: OnceCell<RemoteJwks>,
+    discovery_failed_at: Mutex<Option<Instant>>,
+    fallback_jwks: RemoteJwks,
 }
 
 impl TokenVerifier {
@@ -181,6 +222,7 @@ impl TokenVerifier {
                 .as_ref()
                 .map(|url| RemoteJwks::new(url.to_string())),
             discovered_jwks: OnceCell::new(),
+            discovery_failed_at: Mutex::new(None),
             skip_validation: config.skip_token_validation,
             audience: config.actions_token_audience.clone(),
             issuer,
@@ -211,27 +253,36 @@ impl TokenVerifier {
             .ok_or_else(|| Failure::msg(format!("Discovery document at {url} has no `jwks_uri`")))
     }
 
-    async fn jwks(&self) -> Arc<RemoteJwks> {
+    async fn jwks(&self) -> &RemoteJwks {
         if let Some(jwks) = &self.override_jwks {
-            return Arc::clone(jwks);
+            return jwks;
         }
         let discovered = self
             .discovered_jwks
-            .get_or_try_init(|| async { self.discover_jwks_url().await.map(RemoteJwks::new) })
+            .get_or_try_init(|| async {
+                // The cell runs one attempt at a time, so requests that waited for a failed one
+                // get here next.
+                if failed_recently(*self.discovery_failed_at.lock().await) {
+                    return Err(());
+                }
+                match self.discover_jwks_url().await {
+                    Ok(url) => Ok(RemoteJwks::new(url)),
+                    Err(error) => {
+                        *self.discovery_failed_at.lock().await = Some(Instant::now());
+                        tracing::warn!(
+                            ?error,
+                            fallback = self.fallback_jwks.url,
+                            "OIDC discovery failed; set ACTIONS_TOKEN_JWKS_URL if validation keeps \
+                             failing"
+                        );
+                        Err(())
+                    }
+                }
+            })
             .await;
-        match discovered {
-            Ok(jwks) => Arc::clone(jwks),
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    fallback = self.fallback_jwks.url,
-                    "OIDC discovery failed; set ACTIONS_TOKEN_JWKS_URL if validation keeps failing"
-                );
-                // Deliberately not cached, so the next request retries discovery instead of
-                // pinning the process to a URL that may well be the wrong one.
-                Arc::clone(&self.fallback_jwks)
-            }
-        }
+        // The fallback is deliberately not cached, so discovery is retried after the cooldown
+        // instead of pinning the process to a URL that may well be the wrong one.
+        discovered.unwrap_or(&self.fallback_jwks)
     }
 
     async fn claims(&self, token: &str) -> Result<Claims> {
@@ -268,32 +319,40 @@ impl TokenVerifier {
     }
 
     /// Authorizes a request from its `Authorization: Bearer` runtime token.
-    pub(crate) async fn cache_scope(
-        &self,
-        headers: &HeaderMap,
-    ) -> Result<CacheScope, Unauthorized> {
+    pub(crate) async fn cache_scope(&self, headers: &HeaderMap) -> Result<CacheScope, AuthError> {
         let token = headers
             .get(AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
-            .ok_or(Unauthorized("Authorization header missing or malformed"))?;
+            .ok_or(AuthError::Unauthorized(
+                "Authorization header missing or malformed",
+            ))?;
         let claims = self.claims(token).await.map_err(|error| {
+            if matches!(error, Failure::KeysUnavailable) {
+                return AuthError::KeysUnavailable;
+            }
             tracing::debug!(reason = rejection_reason(&error), "invalid token");
-            Unauthorized("Invalid token")
+            AuthError::Unauthorized("Invalid token")
         })?;
         let Some(scopes) = claims.ac.filter(|ac| !ac.is_empty()) else {
-            return Err(Unauthorized("Token does not contain cache scopes"));
+            return Err(AuthError::Unauthorized(
+                "Token does not contain cache scopes",
+            ));
         };
         let scopes: Vec<ScopeGrant> = serde_json::from_str(&scopes)
-            .map_err(|_parse_error| Unauthorized("Invalid JSON in cache scopes"))?;
+            .map_err(|_parse_error| AuthError::Unauthorized("Invalid JSON in cache scopes"))?;
         if scopes.is_empty() {
-            return Err(Unauthorized("Token does not contain any cache scopes"));
+            return Err(AuthError::Unauthorized(
+                "Token does not contain any cache scopes",
+            ));
         }
         if scopes.iter().any(|grant| grant.scope.is_empty()) {
-            return Err(Unauthorized("Invalid cache scopes"));
+            return Err(AuthError::Unauthorized("Invalid cache scopes"));
         }
         let Some(repo_id) = claims.repository_id.filter(|id| !id.is_empty()) else {
-            return Err(Unauthorized("Token does not contain repository id"));
+            return Err(AuthError::Unauthorized(
+                "Token does not contain repository id",
+            ));
         };
         Ok(CacheScope { scopes, repo_id })
     }

@@ -327,3 +327,21 @@ async fn counts_uploads_hits_misses_and_stored_bytes() {
         "stored bytes"
     );
 }
+
+#[tokio::test]
+async fn unreachable_signing_keys_are_retryable() {
+    // Nothing listens on port 1.
+    let server = TestServer::with(&[
+        ("SKIP_TOKEN_VALIDATION", "false"),
+        ("ACTIONS_TOKEN_JWKS_URL", "http://127.0.0.1:1/jwks"),
+    ])
+    .await;
+    let lookup = server
+        .client()
+        .twirp(
+            "GetCacheEntryDownloadURL",
+            &serde_json::json!({ "key": "key", "version": VERSION }),
+        )
+        .await;
+    assert_eq!(lookup.status(), 503, "`@actions/cache` retries a 503");
+}
