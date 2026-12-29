@@ -15,6 +15,8 @@ pub(crate) enum Failure {
     Http(#[from] reqwest::Error),
     #[error("token: {0}")]
     Token(#[from] jsonwebtoken::errors::Error),
+    #[error("token signing keys are unavailable")]
+    KeysUnavailable,
     #[error("metrics: {0}")]
     Metrics(#[from] prometheus::Error),
     #[error("{0}")]

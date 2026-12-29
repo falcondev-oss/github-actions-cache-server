@@ -35,6 +35,7 @@ If none of these show traffic, work through the list below.
 | Cache steps warn and skip the cache | `CUSTOM_ACTIONS_RESULTS_URL` or `ACTIONS_RESULTS_URL` lacks the trailing slash | Use `http://cache-server.internal:3000/` |
 | Lookups succeed, uploads or downloads time out | Runners cannot reach `API_BASE_URL` | Set [`API_BASE_URL`](/configuration#api_base_url) to an address the runners can reach |
 | Every request answers `401 Invalid token` | The token issuer does not match | Set [`ACTIONS_TOKEN_ISSUER`](/configuration#actions_token_issuer), see [GHES](/guides/github-enterprise-server) |
+| Requests answer `503 Token signing keys are unavailable` | The server cannot fetch the issuer's signing keys. Its log names the URL and the error | Check [`ACTIONS_TOKEN_ISSUER`](/configuration#actions_token_issuer), then let the server reach that URL or set [`ACTIONS_TOKEN_JWKS_URL`](/configuration#actions_token_jwks_url) |
 | Direct downloads fail | Runners cannot reach the bucket, or the credentials cannot sign URLs | Open the network path, see the [storage driver](/storage-drivers) permissions |
 | GHES runner never calls the server | Cache service v2 is off, the runner uses the v1 protocol | [Enable v2](/guides/github-enterprise-server#1-enable-cache-service-v2) |
 | GitHub stops sending jobs to the runner | The runner is more than about 30 days behind | [Update the runner image](/getting-started#keep-the-runner-up-to-date) |

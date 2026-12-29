@@ -194,7 +194,7 @@ Change this if your runner tokens are not issued by `https://token.actions.githu
 - Optional
 - Default: discovered from [`ACTIONS_TOKEN_ISSUER`](#actions_token_issuer)
 
-Explicit JWKS endpoint, skipping OIDC discovery. You should not need this: the URL is normally discovered from the issuer, and if discovery is unavailable the server falls back to `{issuer}/.well-known/jwks`. Set it only if your deployment serves its keys somewhere neither of those finds. A warning naming the fallback URL is logged when discovery fails.
+Explicit JWKS endpoint, skipping OIDC discovery. You should not need this: the URL is normally discovered from the issuer, and if discovery is unavailable the server falls back to `{issuer}/.well-known/jwks`. Set it only if your deployment serves its keys somewhere neither of those finds. A warning naming the fallback URL is logged when discovery fails. While no signing keys can be fetched, requests answer `503`, which `@actions/cache` retries.
 
 ### `ACTIONS_TOKEN_AUDIENCE`
 

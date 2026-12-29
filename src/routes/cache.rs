@@ -9,7 +9,7 @@ use super::AppState;
 use crate::error::Failure;
 use crate::http::HttpError;
 use crate::metrics::LookupResult;
-use crate::scope::{CacheScope, Unauthorized};
+use crate::scope::{AuthError, CacheScope};
 use crate::storage::{CacheQuery, CreatedUpload, EntryIdentity};
 use crate::twirp::{
     CreateCacheEntryRequest, CreateCacheEntryResponse, FinalizeCacheEntryUploadRequest,
@@ -17,9 +17,12 @@ use crate::twirp::{
     GetCacheEntryDownloadUrlResponse,
 };
 
-impl From<Unauthorized> for TwirpErrorResponse {
-    fn from(unauthorized: Unauthorized) -> Self {
-        twirp::unauthenticated(unauthorized.0)
+impl From<AuthError> for TwirpErrorResponse {
+    fn from(error: AuthError) -> Self {
+        match error {
+            AuthError::Unauthorized(reason) => twirp::unauthenticated(reason),
+            AuthError::KeysUnavailable => twirp::unavailable(error.to_string()),
+        }
     }
 }
 

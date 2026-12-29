@@ -1,5 +1,7 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use axum::Router;
-use axum::http::HeaderValue;
+use axum::http::{HeaderValue, StatusCode};
 use axum::routing::get;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
@@ -34,17 +36,56 @@ const SIGNING_KEY: &str = "MC4CAQAwBQYDK2VwBCIEIIeuNgsi//Fdbe35Iso7yXEemjguYhGDx
 const PUBLIC_KEY_X: &str = "_UCvV5rHWyhUXvtwtOVx6QFdnhdlV6adbn87zLU2wyI";
 const ISSUER: &str = "https://issuer.test";
 
+fn key_set() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": PUBLIC_KEY_X }]
+    }))
+}
+
+/// Fails every request until told to serve [`key_set`], slowly enough that concurrent requests
+/// overlap.
+#[derive(Debug)]
+struct Upstream {
+    failing: AtomicBool,
+    requests: AtomicUsize,
+}
+
+impl Upstream {
+    async fn failing() -> (String, Arc<Self>) {
+        let upstream = Arc::new(Self {
+            failing: AtomicBool::new(true),
+            requests: AtomicUsize::new(0),
+        });
+        let state = Arc::clone(&upstream);
+        let url = serve(Router::new().fallback(move || {
+            let state = Arc::clone(&state);
+            async move {
+                state.requests.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if state.failing.load(Ordering::SeqCst) {
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                Ok(key_set())
+            }
+        }))
+        .await;
+        (url, upstream)
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+/// Authorizes 20 valid tokens at once.
+async fn burst(verifier: &TokenVerifier) -> Vec<Result<CacheScope, AuthError>> {
+    let headers = bearer(&serde_json::json!({}));
+    futures_util::future::join_all((0..20).map(|_| verifier.cache_scope(&headers))).await
+}
+
 /// A verifier that checks signatures against [`SIGNING_KEY`].
 async fn signature_verifier(vars: &[(&str, &str)]) -> TokenVerifier {
-    let jwks = serve(Router::new().route(
-        "/jwks",
-        get(|| async {
-            axum::Json(serde_json::json!({
-                "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": PUBLIC_KEY_X }]
-            }))
-        }),
-    ))
-    .await;
+    let jwks = serve(Router::new().route("/jwks", get(|| async { key_set() }))).await;
     let jwks_url = format!("{jwks}/jwks");
     let mut vars = vars.to_vec();
     vars.extend([
@@ -105,7 +146,7 @@ async fn verified_tokens_need_exp_and_well_formed_scopes() {
         verifier
             .cache_scope(&bearer(&serde_json::json!({ "exp": null })))
             .await,
-        Err(Unauthorized("Invalid token")),
+        Err(AuthError::Unauthorized("Invalid token")),
         "a token without exp never expires"
     );
     for ac in [
@@ -243,10 +284,7 @@ async fn discovers_the_jwks_uri() {
 
 #[tokio::test]
 async fn fails_discovery_without_document_or_jwks_uri() {
-    let missing = issuer(get(|| async {
-        (axum::http::StatusCode::NOT_FOUND, "Not Found")
-    }))
-    .await;
+    let missing = issuer(get(|| async { (StatusCode::NOT_FOUND, "Not Found") })).await;
     let not_served = verifier(&[("ACTIONS_TOKEN_ISSUER", &missing)])
         .discover_jwks_url()
         .await
@@ -269,5 +307,82 @@ async fn fails_discovery_without_document_or_jwks_uri() {
     assert!(
         no_uri.contains("`jwks_uri`"),
         "missing jwks_uri is reported: {no_uri}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_requests_share_a_jwks_fetch_and_its_failure() {
+    let (url, upstream) = Upstream::failing().await;
+    let verifier = verifier(&[
+        ("ACTIONS_TOKEN_ISSUER", ISSUER),
+        ("ACTIONS_TOKEN_JWKS_URL", &url),
+    ]);
+    let jwks = verifier.override_jwks.as_ref().unwrap();
+
+    for result in burst(&verifier).await {
+        assert_eq!(
+            result,
+            Err(AuthError::KeysUnavailable),
+            "an unreachable JWKS does not make the token invalid"
+        );
+    }
+    assert_eq!(upstream.requests(), 1, "the failure is shared");
+
+    upstream.failing.store(false, Ordering::SeqCst);
+    *jwks.failed_at.lock().await = Instant::now().checked_sub(FAILURE_COOLDOWN);
+    assert!(
+        burst(&verifier).await.iter().all(Result::is_ok),
+        "recovers after the cooldown"
+    );
+    assert_eq!(upstream.requests(), 2, "the refetch is shared");
+
+    jwks.cached.lock().await.as_mut().unwrap().1 =
+        Instant::now().checked_sub(JWKS_MAX_AGE).unwrap();
+    upstream.failing.store(true, Ordering::SeqCst);
+    assert!(
+        burst(&verifier)
+            .await
+            .iter()
+            .all(|result| *result == Err(AuthError::KeysUnavailable)),
+        "expired keys are not trusted"
+    );
+    assert_eq!(upstream.requests(), 3, "the refresh is shared");
+}
+
+#[tokio::test]
+async fn cached_keys_do_not_wait_for_a_fetch() {
+    let verifier = signature_verifier(&[]).await;
+    let headers = bearer(&serde_json::json!({}));
+    verifier.cache_scope(&headers).await.unwrap();
+    let _fetching = verifier
+        .override_jwks
+        .as_ref()
+        .unwrap()
+        .failed_at
+        .lock()
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), verifier.cache_scope(&headers))
+        .await
+        .expect("does not wait for the running fetch")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_requests_share_a_failed_discovery() {
+    let (url, upstream) = Upstream::failing().await;
+    let verifier = verifier(&[("ACTIONS_TOKEN_ISSUER", &url)]);
+    burst(&verifier).await;
+    assert_eq!(
+        upstream.requests(),
+        2,
+        "one discovery and one fetch of the fallback JWKS"
+    );
+
+    *verifier.discovery_failed_at.lock().await = Instant::now().checked_sub(FAILURE_COOLDOWN);
+    verifier.jwks().await;
+    assert_eq!(
+        upstream.requests(),
+        3,
+        "discovery is retried after the cooldown"
     );
 }
