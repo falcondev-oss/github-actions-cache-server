@@ -1,6 +1,5 @@
 //! Authorization from the GitHub Actions runtime token.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
@@ -100,12 +99,12 @@ struct RemoteJwks {
 }
 
 impl RemoteJwks {
-    fn new(url: String) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(url: String) -> Self {
+        Self {
             url,
             cached: Mutex::new(None),
             failed_at: Mutex::new(None),
-        })
+        }
     }
 
     /// The keys that may have signed a token with `header`.
@@ -204,10 +203,10 @@ pub(crate) struct TokenVerifier {
     audience: Option<Vec<String>>,
     skip_validation: bool,
     http: reqwest::Client,
-    override_jwks: Option<Arc<RemoteJwks>>,
-    discovered_jwks: OnceCell<Arc<RemoteJwks>>,
+    override_jwks: Option<RemoteJwks>,
+    discovered_jwks: OnceCell<RemoteJwks>,
     discovery_failed_at: Mutex<Option<Instant>>,
-    fallback_jwks: Arc<RemoteJwks>,
+    fallback_jwks: RemoteJwks,
 }
 
 impl TokenVerifier {
@@ -254,9 +253,9 @@ impl TokenVerifier {
             .ok_or_else(|| Failure::msg(format!("Discovery document at {url} has no `jwks_uri`")))
     }
 
-    async fn jwks(&self) -> Arc<RemoteJwks> {
+    async fn jwks(&self) -> &RemoteJwks {
         if let Some(jwks) = &self.override_jwks {
-            return Arc::clone(jwks);
+            return jwks;
         }
         let discovered = self
             .discovered_jwks
@@ -283,7 +282,7 @@ impl TokenVerifier {
             .await;
         // The fallback is deliberately not cached, so discovery is retried after the cooldown
         // instead of pinning the process to a URL that may well be the wrong one.
-        Arc::clone(discovered.unwrap_or(&self.fallback_jwks))
+        discovered.unwrap_or(&self.fallback_jwks)
     }
 
     async fn claims(&self, token: &str) -> Result<Claims> {
